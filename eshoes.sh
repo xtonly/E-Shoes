@@ -2259,7 +2259,7 @@ show_main_menu() {
     echo -e "  ${CYAN}3.${RESET} ${WHITE}节点服务管理${RESET}  ${GRAY}— 无损更新 / 改端口 / 改SNI / 切换加密${RESET}"
     echo -e "  ${CYAN}4.${RESET} ${WHITE}查看节点链接${RESET}  ${GRAY}— 实时校准双栈动态 IP 并输出订阅${RESET}"
     echo -e "  ${CYAN}5.${RESET} ${WHITE}查看实时日志${RESET}  ${GRAY}— 追踪 Shoes 核心运行状态与排错${RESET}"
-    echo -e "  ${CYAN}6.${RESET} ${WHITE}SOCKS5 出口管理${RESET} ${GRAY}— 单独开关 AI 专用 SOCKS5 节点 (${socks_stat}${GRAY})${RESET}"
+    echo -e "  ${CYAN}6.${RESET} ${WHITE}SS5出口管理${RESET} ${GRAY}— 单独开关 AI 专用 SOCKS5 节点 (${socks_stat}${GRAY})${RESET}"
     echo -e "${LINE_LIGHT}"
     echo -e "  ${CYAN}0.${RESET} ${WHITE}退出管理脚本${RESET}"
     echo -e "${LINE_HEAVY}"
