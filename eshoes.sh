@@ -3172,8 +3172,10 @@ while true; do
             echo "" && read -n 1 -s -r -p "按任意键继续..."
             ;;
         5)
-            echo -e "\n${YELLOW}--> 按 Ctrl+C 退出日志查看${RESET}"
-            journalctl -u shoes -f
+            echo -e "\n${YELLOW}--> 按 Ctrl+C 退出日志查看并返回主菜单${RESET}"
+            trap ':' INT
+            journalctl -u shoes -f --no-pager || true
+            trap - INT
             ;;
         6)
             socks5_menu
