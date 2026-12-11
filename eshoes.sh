@@ -2,14 +2,15 @@
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # ======================================================================
-# E-Shoes 代理节点一键管理脚本 (v4.6.2 — 深度适配 Shoes v0.3.8+)
-# 新增：主菜单独立 SOCKS5 出口管理模块 (默认安装不开启，完全不影响原有节点)
-# 修复：GitHub 最新版本号探测移除致命 -I (HEAD) 请求，改用零限流 302 Location 提取 + 双栈/镜像多级兜底
-# 修复：SS-2022 128-GCM (16B) 与 256-GCM (32B) 密钥长度自适应校验
-# 强化：无损原子更新核心 (沙盒预检 --version 与 --dry-run 通过才替换，清理 licenses/ 残留)
-# 修复：订阅链接节点名称标准 URL 编码 + 国旗 Emoji 4字节终端列宽精准对齐
-# 修复：独立 98-shoes 系统调优配置，卸载时绝不误伤全局 BBR 配置 + 锁定 bindv6only=0
-# 适配：Shoes v0.3.8 TLS SNI 规范化 (剥离末尾点号与非法纯十六进制后缀)
+# E-Shoes 代理节点一键管理脚本 (v4.6.4 — 深度逻辑审计与原子回滚强化版)
+# 修复：.env 与 config.yaml 安全单引号转义 + read -r，彻底消除命令/YAML注入
+# 修复：移除 --no-check-certificate，临时目录 mktemp 随机化，镜像下载需确认
+# 强化：shoes 低权限系统用户+同名组兼容创建 + 配置文件 750/640/600 隔离
+# 强化：AnyTLS 独立随机密码 (不再复用 Reality PUBLIC_KEY)，向后兼容旧配置
+# 修复：独立生成带版本标记的 /usr/local/bin/shoes-ip-sync，升级自动刷新
+# 修复：flock -w 30 文件锁 + 证书备份前置 + 统一配置回滚，消除逻辑打架
+# 修复：nftables 多表遍历、Shoes-Proxy 精准幂等、保留权限及 none 不污染
+# 修复：bindv6only=0 持久化+兜底校验、HTTPS 探测、端口八进制与截断性能优化
 # ======================================================================
 
 # ================== 颜色代码与风格统一 ==================
@@ -38,8 +39,9 @@ IP_SYNC_SERVICE="/etc/systemd/system/shoes-ip-sync.service"
 IP_SYNC_TIMER="/etc/systemd/system/shoes-ip-sync.timer"
 LIMITS_CONF="/etc/security/limits.d/98-shoes-limits.conf"
 SYSCTL_CONF="/etc/sysctl.d/98-shoes-tuning.conf"
-SCRIPT_SOURCE="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
-TMP_DIR="/tmp/shoesdl"
+LOCK_FILE="/run/shoes-manage.lock"
+IP_SYNC_VER="4.6.4"
+SHOES_USER="shoes"
 GH_DL_PREFIX="https://github.com"
 
 # 默认 SS-2022 算法 (兼容外部 sed 替换为 2022-blake3-aes-128-gcm)
@@ -52,6 +54,7 @@ SYNC_V6_CHANGED=0
 SYNC_V6_OLD=""
 CACHED_LIVE_V4=""
 CACHED_LIVE_V6=""
+LOCK_DEPTH=0
 
 # 端口范围常量：严格限制在 20300 之后 (20301 - 60000)
 PORT_MIN=20301
@@ -62,22 +65,226 @@ require_root() {
     [[ $EUID -ne 0 ]] && { echo -e "${RED}错误：请使用 root 用户运行此脚本${RESET}"; exit 1; }
 }
 
+require_systemd() {
+    if ! command -v systemctl >/dev/null 2>&1 || [[ ! -d /run/systemd/system ]]; then
+        echo -e "${RED}错误：当前系统未运行 systemd，本脚本暂不支持非 systemd 环境！${RESET}"
+        exit 1
+    fi
+}
+
 ensure_base_deps() {
     local missing=()
     command -v curl >/dev/null 2>&1 || missing+=("curl")
-    command -v wget >/dev/null 2>&1 || missing+=("wget")
     command -v openssl >/dev/null 2>&1 || missing+=("openssl")
     command -v tar >/dev/null 2>&1 || missing+=("tar")
+    command -v ss >/dev/null 2>&1 || missing+=("iproute2")
+    command -v flock >/dev/null 2>&1 || missing+=("util-linux")
     if (( ${#missing[@]} > 0 )); then
         if command -v apt-get >/dev/null 2>&1; then
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -y >/dev/null 2>&1 && apt-get install -y "${missing[@]}" ca-certificates >/dev/null 2>&1
+        elif command -v dnf >/dev/null 2>&1; then
+            dnf install -y "${missing[@]}" ca-certificates >/dev/null 2>&1
         elif command -v yum >/dev/null 2>&1; then
             yum install -y "${missing[@]}" ca-certificates >/dev/null 2>&1
-        elif command -v apk >/dev/null 2>&1; then
-            apk add --no-cache "${missing[@]}" ca-certificates >/dev/null 2>&1
         fi
     fi
+}
+
+# ================== 文件锁与安全序列化工具 ==================
+acquire_lock() {
+    if (( LOCK_DEPTH > 0 )); then
+        LOCK_DEPTH=$((LOCK_DEPTH + 1))
+        return 0
+    fi
+    if command -v flock >/dev/null 2>&1; then
+        mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || true
+        exec 200>"$LOCK_FILE"
+        if ! flock -w 30 -x 200; then
+            echo -e "${RED}错误：获取配置锁超时，可能有另一进程正在操作！${RESET}" >&2
+            return 1
+        fi
+    fi
+    LOCK_DEPTH=1
+}
+
+release_lock() {
+    if (( LOCK_DEPTH <= 0 )); then
+        return 0
+    fi
+    LOCK_DEPTH=$((LOCK_DEPTH - 1))
+    if (( LOCK_DEPTH == 0 )) && command -v flock >/dev/null 2>&1; then
+        flock -u 200 2>/dev/null || true
+        exec 200>&- 2>/dev/null || true
+    fi
+}
+
+# 安全单引号转义，写入 .env（彻底防止命令注入与变量展开）
+env_quote() {
+    local v="$1"
+    v=$(printf "%s" "$v" | tr -d '\r\n')
+    local esc
+    esc=$(printf "%s\n" "$v" | sed "s/'/'\\\\''/g")
+    printf "'%s'" "$esc"
+}
+
+# 安全 YAML 单引号转义，写入 config.yaml
+yaml_quote() {
+    local v="$1"
+    v=$(printf "%s" "$v" | tr -d '\r\n')
+    local esc
+    esc=$(printf "%s\n" "$v" | sed "s/'/''/g")
+    printf "'%s'" "$esc"
+}
+
+load_env_file() {
+    [[ ! -f "${SHOES_ENV_FILE}" ]] && return 1
+    # shellcheck disable=SC1090
+    source "${SHOES_ENV_FILE}"
+    [[ -z "$ANYTLS_SNI" ]] && ANYTLS_SNI="cdn.cloudflare.net"
+    [[ -z "$ANYTLS_PASS" ]] && ANYTLS_PASS="${PUBLIC_KEY}"
+    [[ -z "$SOCKS_ENABLED" ]] && SOCKS_ENABLED="0"
+    [[ -z "$SS_METHOD" ]] && SS_METHOD="${DEFAULT_SS_METHOD}"
+    return 0
+}
+
+get_env_val() {
+    local key="$1"
+    [[ "$key" =~ ^[A-Z0-9_]+$ ]] || return 1
+    [[ ! -f "${SHOES_ENV_FILE}" ]] && return 0
+    (
+        # shellcheck disable=SC1090
+        source "${SHOES_ENV_FILE}" 2>/dev/null || exit 0
+        printf '%s' "${!key:-}"
+    )
+}
+
+# ================== 用户与权限管理 ==================
+has_shoes_user_and_group() {
+    id -u "${SHOES_USER}" >/dev/null 2>&1 && getent group "${SHOES_USER}" >/dev/null 2>&1
+}
+
+ensure_shoes_user() {
+    if has_shoes_user_and_group; then
+        return 0
+    fi
+    if ! getent group "${SHOES_USER}" >/dev/null 2>&1; then
+        if command -v groupadd >/dev/null 2>&1; then
+            groupadd --system "${SHOES_USER}" >/dev/null 2>&1 || true
+        elif command -v addgroup >/dev/null 2>&1; then
+            addgroup --system "${SHOES_USER}" >/dev/null 2>&1 || true
+        fi
+    fi
+    local nologin_shell="/usr/sbin/nologin"
+    [[ ! -x "$nologin_shell" ]] && nologin_shell="/sbin/nologin"
+    [[ ! -x "$nologin_shell" ]] && nologin_shell="/bin/false"
+    if ! id -u "${SHOES_USER}" >/dev/null 2>&1; then
+        if command -v useradd >/dev/null 2>&1; then
+            if getent group "${SHOES_USER}" >/dev/null 2>&1; then
+                useradd --system -g "${SHOES_USER}" --no-create-home --shell "$nologin_shell" "${SHOES_USER}" >/dev/null 2>&1 || true
+            else
+                useradd --system --no-create-home --shell "$nologin_shell" "${SHOES_USER}" >/dev/null 2>&1 || true
+            fi
+        elif command -v adduser >/dev/null 2>&1; then
+            adduser --system --group --no-create-home --shell "$nologin_shell" "${SHOES_USER}" >/dev/null 2>&1 || true
+        fi
+    fi
+    has_shoes_user_and_group
+}
+
+get_service_user() {
+    if has_shoes_user_and_group; then
+        echo "${SHOES_USER}"
+    else
+        echo "root"
+    fi
+}
+
+apply_conf_permissions() {
+    mkdir -p "${SHOES_CONF_DIR}"
+    if has_shoes_user_and_group; then
+        chown root:"${SHOES_USER}" "${SHOES_CONF_DIR}" 2>/dev/null || true
+        chmod 750 "${SHOES_CONF_DIR}" 2>/dev/null || true
+        for f in "${SHOES_CONF_FILE}" "${SHOES_CONF_DIR}/cert.pem" "${SHOES_CONF_DIR}/key.pem"; do
+            if [[ -f "$f" ]]; then
+                chown root:"${SHOES_USER}" "$f" 2>/dev/null || true
+                chmod 640 "$f" 2>/dev/null || true
+            fi
+        done
+    else
+        chown root:root "${SHOES_CONF_DIR}" 2>/dev/null || true
+        chmod 700 "${SHOES_CONF_DIR}" 2>/dev/null || true
+        for f in "${SHOES_CONF_FILE}" "${SHOES_CONF_DIR}/cert.pem" "${SHOES_CONF_DIR}/key.pem"; do
+            if [[ -f "$f" ]]; then
+                chown root:root "$f" 2>/dev/null || true
+                chmod 600 "$f" 2>/dev/null || true
+            fi
+        done
+    fi
+    for f in "${SHOES_ENV_FILE}" "${SHOES_LINK_FILE}"; do
+        if [[ -f "$f" ]]; then
+            chown root:root "$f" 2>/dev/null || true
+            chmod 600 "$f" 2>/dev/null || true
+        fi
+    done
+}
+
+write_systemd_service() {
+    local svc_user
+    svc_user=$(get_service_user)
+    local tmp_svc="${SYSTEMD_FILE}.tmp.$$"
+
+    if [[ "$svc_user" == "${SHOES_USER}" ]]; then
+        cat > "$tmp_svc" <<EOF
+[Unit]
+Description=Shoes Proxy Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=${SHOES_USER}
+Group=${SHOES_USER}
+WorkingDirectory=${SHOES_CONF_DIR}
+Environment="RUST_LOG=error,shoes::tcp::tcp_server=off"
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadOnlyPaths=${SHOES_CONF_DIR}
+ExecStartPre=${SHOES_BIN} --dry-run ${SHOES_CONF_FILE}
+ExecStart=${SHOES_BIN} ${SHOES_CONF_FILE}
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    else
+        cat > "$tmp_svc" <<EOF
+[Unit]
+Description=Shoes Proxy Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=${SHOES_CONF_DIR}
+Environment="RUST_LOG=error,shoes::tcp::tcp_server=off"
+ExecStartPre=${SHOES_BIN} --dry-run ${SHOES_CONF_FILE}
+ExecStart=${SHOES_BIN} ${SHOES_CONF_FILE}
+Restart=on-failure
+RestartSec=3
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    fi
+    chmod 644 "$tmp_svc"
+    mv -f "$tmp_svc" "${SYSTEMD_FILE}"
 }
 
 # ================== 辅助与编码排版函数 ==================
@@ -113,72 +320,63 @@ urlencode() {
     printf "%s" "$out"
 }
 
-# 生成 SOCKS5 随机用户名与高强度密码
+# 生成随机凭据
 generate_socks_user() {
     echo "ai$(openssl rand -hex 3)"
 }
 
 generate_socks_pass() {
-    openssl rand -base64 18 | tr -dc 'A-Za-z0-9' | head -c 16
+    openssl rand -base64 32 | tr -dc 'A-Za-z0-9' | head -c 16
+}
+
+generate_anytls_pass() {
+    openssl rand -base64 36 | tr -dc 'A-Za-z0-9' | head -c 24
 }
 
 # 根据 SS-2022 算法精准生成并校验对应字节长度的 Base64 密钥 (兼容 128-gcm=16B 与 256-gcm=32B)
 generate_ss2022_key() {
     local cipher="$1"
     local key_bytes=32
-    local expected_len=44
     if [[ "$cipher" == *"128"* ]]; then
         key_bytes=16
-        expected_len=24
     fi
 
     local pw=""
     if [[ -x "${SHOES_BIN}" ]]; then
         pw=$("${SHOES_BIN}" generate-shadowsocks-2022-password --cipher "${cipher}" 2>/dev/null | tail -n 1 | awk '{print $NF}' | tr -d '\r\n[:space:]')
     fi
-    if [[ ${#pw} -ne $expected_len ]]; then
+    if ! is_valid_ss2022_key "$cipher" "$pw"; then
         pw=$(openssl rand -base64 "$key_bytes" | tr -d '\r\n[:space:]')
     fi
     echo "$pw"
 }
 
-# 校验现有密钥长度是否匹配当前 SS-2022 算法
+# 校验现有密钥长度与 Base64 格式是否匹配当前 SS-2022 算法
 is_valid_ss2022_key() {
     local cipher="$1"
     local pw="$2"
     if [[ "$cipher" == *"128"* ]]; then
-        [[ ${#pw} -eq 24 ]]
+        [[ ${#pw} -eq 24 ]] && [[ "$pw" =~ ^[A-Za-z0-9+/]{22}==$ ]]
     else
-        [[ ${#pw} -eq 44 ]]
+        [[ ${#pw} -eq 44 ]] && [[ "$pw" =~ ^[A-Za-z0-9+/]{43}=$ ]]
     fi
 }
 
 # 计算包含 ANSI 颜色、CJK 汉字及 4 字节国旗/Emoji 的真实终端显示列宽
 str_display_width() {
-    local s clean_sym ascii_str non_ascii rem_chars rem_bytes
+    local s clean_sym ascii_str non_ascii
     s=$(printf "%b" "$1" | sed -E 's/\x1B\[[0-9;]*[a-zA-Z]//g')
-    # 将单宽度的制表/状态符号归一为单字节 X
     clean_sym=$(printf "%s" "$s" | sed 's/[●○✔→—─━│╭╮╰╯├┤┬┴┼]/X/g')
 
-    # 若系统存在 wc -L 且当前 locale 支持 UTF-8，优先用结合补偿算法精确计算
-    ascii_str=$(LC_ALL=C printf "%s" "$clean_sym" | tr -cd '\000-\177')
+    ascii_str=$(printf "%s" "$clean_sym" | LC_ALL=C tr -cd '\000-\177')
     local ascii_len=${#ascii_str}
-    non_ascii=$(LC_ALL=C printf "%s" "$clean_sym" | tr -d '\000-\177')
+    non_ascii=$(printf "%s" "$clean_sym" | LC_ALL=C tr -d '\000-\177')
     if [[ -z "$non_ascii" ]]; then
         echo "$ascii_len"
         return
     fi
 
-    # 区分 3 字节 CJK (每字符占 2 列) 与 4 字节 Emoji/区域指示符
-    rem_chars=${#non_ascii}
-    rem_bytes=$(LC_ALL=C printf "%s" "$non_ascii" | wc -c)
-    local emoji4=$(( rem_bytes - 3 * rem_chars ))
-    (( emoji4 < 0 )) && emoji4=0
-    local cjk=$(( rem_chars - emoji4 ))
-    (( cjk < 0 )) && cjk=0
-
-    local wide_cols=$(( cjk * 2 + emoji4 * 2 ))
-    if command -v python3 >/dev/null 2>&1 && (( emoji4 > 0 )); then
+    if command -v python3 >/dev/null 2>&1; then
         local py_w
         py_w=$(python3 - "$clean_sym" <<'PY' 2>/dev/null
 import sys, unicodedata
@@ -201,7 +399,17 @@ PY
             return
         fi
     fi
-    echo $(( ascii_len + wide_cols ))
+
+    # 无 python3 时的 UTF-8 启发式回退：区分 CJK (3B->2列) 与 4B Emoji (含成对国旗区域指示符)
+    local rem_chars rem_bytes emoji4 cjk
+    rem_chars=$(LC_ALL=C.UTF-8 bash -c 'printf "%s" "${#1}"' _ "$non_ascii" 2>/dev/null || echo "${#non_ascii}")
+    rem_bytes=$(printf "%s" "$non_ascii" | LC_ALL=C wc -c)
+    emoji4=$(( rem_bytes - 3 * rem_chars ))
+    (( emoji4 < 0 )) && emoji4=0
+    cjk=$(( rem_chars - emoji4 ))
+    (( cjk < 0 )) && cjk=0
+    # 4字节区域指示符通常成对构成国旗(每对2列)，平均每个4字节字符约1.5列，保守按2列计仅偏宽不溢行
+    echo $(( ascii_len + cjk * 2 + emoji4 * 2 ))
 }
 
 # 按指定终端列宽填充单元格
@@ -231,18 +439,103 @@ print_ip_table_row() {
     echo -e "  ${GRAY}│${RESET} ${c1} ${GRAY}│${RESET} ${c2} ${GRAY}│${RESET} ${c3} ${GRAY}│${RESET}"
 }
 
-# 优雅缩写超长文本 / DDNS 域名 / IPv6 地址以适配表格列宽
+# 按终端显示列宽优雅缩写超长文本 / DDNS 域名 / 中文前缀
 shorten_middle() {
     local str="$1"
-    local max_len="${2:-22}"
+    local max_w="${2:-22}"
     [[ -z "$str" ]] && { echo ""; return; }
-    if (( $(str_display_width "$str") <= max_len )); then
-        echo "$str"
-    else
-        local half=$(( (max_len - 2) / 2 ))
-        (( half < 2 )) && half=2
-        echo "${str:0:$half}..${str: -$half}"
+
+    local non_ascii
+    non_ascii=$(printf "%s" "$str" | LC_ALL=C tr -d '\000-\177')
+    if [[ -z "$non_ascii" ]]; then
+        if (( ${#str} <= max_w )); then
+            echo "$str"
+        else
+            local side_w=$(( (max_w - 2) / 2 ))
+            (( side_w < 2 )) && side_w=2
+            echo "${str:0:$side_w}..${str: -$side_w}"
+        fi
+        return
     fi
+
+    if command -v python3 >/dev/null 2>&1; then
+        local py_out
+        py_out=$(python3 - "$str" "$max_w" <<'PY' 2>/dev/null
+import sys, unicodedata
+s = sys.argv[1]
+max_w = int(sys.argv[2])
+def char_w(ch):
+    cp = ord(ch)
+    if cp in (0x200D, 0xFE0F):
+        return 0
+    eaw = unicodedata.east_asian_width(ch)
+    return 2 if eaw in ('W', 'F') or cp >= 0x1F300 or (0x1F1E6 <= cp <= 0x1F1FF) else 1
+def tok_list(text):
+    tokens, i, n = [], 0, len(text)
+    while i < n:
+        cp = ord(text[i])
+        if 0x1F1E6 <= cp <= 0x1F1FF and i + 1 < n and 0x1F1E6 <= ord(text[i+1]) <= 0x1F1FF:
+            tokens.append((text[i:i+2], 2)); i += 2
+        else:
+            tokens.append((text[i], char_w(text[i]))); i += 1
+    return tokens
+toks = tok_list(s)
+if sum(w for _, w in toks) <= max_w:
+    print(s)
+else:
+    side_w = max(2, (max_w - 2) // 2)
+    left, lw = [], 0
+    for t, w in toks:
+        if lw + w <= side_w:
+            left.append(t); lw += w
+        else:
+            break
+    right, rw = [], 0
+    for t, w in reversed(toks):
+        if rw + w <= side_w:
+            right.append(t); rw += w
+        else:
+            break
+    if not left and toks:
+        left.append(toks[0][0])
+    if not right and toks:
+        right.append(toks[-1][0])
+    print("".join(left) + ".." + "".join(reversed(right)))
+PY
+)
+        if [[ -n "$py_out" ]]; then
+            echo "$py_out"
+            return
+        fi
+    fi
+
+    if (( $(str_display_width "$str") <= max_w )); then
+        echo "$str"
+        return
+    fi
+    local side_w=$(( (max_w - 2) / 2 ))
+    (( side_w < 2 )) && side_w=2
+    local len=${#str}
+    local left="" right="" i ch
+    for (( i=0; i<len; i++ )); do
+        ch="${str:i:1}"
+        if (( $(str_display_width "${left}${ch}") <= side_w )); then
+            left+="$ch"
+        else
+            break
+        fi
+    done
+    for (( i=len-1; i>=0; i-- )); do
+        ch="${str:i:1}"
+        if (( $(str_display_width "${ch}${right}") <= side_w )); then
+            right="${ch}${right}"
+        else
+            break
+        fi
+    done
+    [[ -z "$left" ]] && left="${str:0:1}"
+    [[ -z "$right" ]] && right="${str: -1}"
+    echo "${left}..${right}"
 }
 
 format_ipv6_short() {
@@ -291,14 +584,25 @@ compact_old_ipv6() {
     echo "原 ..:${t:0:6}"
 }
 
-# 规范化并校验 TLS SNI 域名 (适配 Shoes v0.3.8: 去末尾点号，拒绝纯十六进制数字顶级域)
+# 规范化并校验 TLS SNI 域名 (适配 Shoes v0.3.8: 去末尾点号，逐标签校验，拒绝纯十六进制数字顶级域)
 normalize_and_validate_sni() {
     local raw="$1"
     local cleaned
-    cleaned=$(echo "$raw" | tr -d '[:space:]' | sed -E 's#^https?://##; s#/.*$##; s#:[0-9]+$##; s#\.*$##')
+    cleaned=$(printf "%s" "$raw" | tr -d '[:space:]' | sed -E 's#^https?://##; s#/.*$##; s#:[0-9]+$##; s#\.*$##')
     [[ -z "$cleaned" ]] && return 1
-    [[ "$cleaned" =~ ^[a-zA-Z0-9.-]+\.[a-zA-Z0-9-]+$ ]] || return 1
-    local final_label="${cleaned##*.}"
+    [[ "$cleaned" == *..* ]] && return 1
+    [[ "$cleaned" == *.* ]] || return 1
+
+    local IFS='.' label
+    local labels=()
+    read -ra labels <<< "$cleaned"
+    (( ${#labels[@]} < 2 )) && return 1
+    for label in "${labels[@]}"; do
+        [[ -n "$label" ]] || return 1
+        [[ "$label" =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?$ ]] || return 1
+    done
+
+    local final_label="${labels[${#labels[@]}-1]}"
     if [[ "$final_label" =~ ^(0[xX][0-9a-fA-F]+|[0-9]+)$ ]]; then
         return 1
     fi
@@ -306,32 +610,56 @@ normalize_and_validate_sni() {
     return 0
 }
 
+is_valid_port() {
+    local p="$1"
+    [[ "$p" =~ ^[1-9][0-9]*$ ]] && (( 10#$p >= PORT_MIN && 10#$p <= PORT_MAX ))
+}
+
 # 检测端口是否被系统占用
 is_port_used() {
     local port="$1"
-    ss -tuln 2>/dev/null | awk '{print $5}' | grep -qE ":${port}$"
+    if command -v ss >/dev/null 2>&1; then
+        ss -tuln 2>/dev/null | awk '{print $5}' | grep -qE ":${port}$"
+    elif command -v netstat >/dev/null 2>&1; then
+        netstat -tuln 2>/dev/null | awk '{print $4}' | grep -qE ":${port}$"
+    else
+        return 1
+    fi
 }
 
-# 在 20301-60000 范围内获取未占用的随机端口
+# 在 20301-60000 范围内获取未占用的随机端口 (支持无 shuf 回退 + 有限重试防死循环)
 pick_random_port() {
     local rand_p
-    while true; do
-        rand_p=$(shuf -i ${PORT_MIN}-${PORT_MAX} -n 1)
-        if ! is_port_used "$rand_p"; then
-            echo "$rand_p"
-            return
+    local tries=0
+    local span=$((PORT_MAX - PORT_MIN + 1))
+    while (( tries < 200 )); do
+        if command -v shuf >/dev/null 2>&1; then
+            rand_p=$(shuf -i "${PORT_MIN}-${PORT_MAX}" -n 1 2>/dev/null)
+        else
+            rand_p=$(( PORT_MIN + (RANDOM * 32768 + RANDOM) % span ))
         fi
+        if is_valid_port "$rand_p" && ! is_port_used "$rand_p"; then
+            echo "$rand_p"
+            return 0
+        fi
+        tries=$((tries + 1))
     done
+    echo "$(( PORT_MIN + (RANDOM % 1000) ))"
 }
 
 # 为 VLESS 优先挑选 20300 之后的类 HTTPS 尾号端口，若均被占用则回退随机端口
 pick_vless_port() {
     local alt_ports=(20443 21443 22443 23443 24443 25443 28443 30443 38443 44443 58443)
-    local shuffled=($(shuf -e "${alt_ports[@]}"))
+    local p shuffled=()
+    if command -v shuf >/dev/null 2>&1; then
+        mapfile -t shuffled < <(shuf -e "${alt_ports[@]}")
+    else
+        shuffled=("${alt_ports[@]}")
+    fi
     for p in "${shuffled[@]}"; do
         if ! is_port_used "$p"; then
             echo "$p"
-            return
+            return 0
         fi
     done
     pick_random_port
@@ -389,37 +717,55 @@ detect_firewall() {
     echo "none"
 }
 
+# 列出所有包含 hook input 的 (family, table, chain)，兼容 ip/ip6 分表与 inet 单表
+nft_list_input_chains() {
+    nft list ruleset 2>/dev/null | awk '
+        /^table / { fam=$2; tab=$3; in_tab=1; next }
+        in_tab && /^[[:space:]]*chain / { chn=$2; in_chn=1; next }
+        in_tab && in_chn && /hook input/ { print fam, tab, chn; in_chn=0; next }
+        in_tab && /^\}/ { in_tab=0; in_chn=0 }
+    '
+}
+
 fw_open_port() {
     local port="$1"
     local fw_type="$2"
+    local proto_mode="${3:-both}" # both | tcp
     [[ -z "$port" ]] && return
+
+    local protos=("tcp")
+    [[ "$proto_mode" == "both" ]] && protos+=("udp")
 
     case "$fw_type" in
         ufw)
-            ufw allow "${port}/tcp" comment 'Shoes-Proxy' >/dev/null 2>&1
-            ufw allow "${port}/udp" comment 'Shoes-Proxy' >/dev/null 2>&1
+            for pr in "${protos[@]}"; do
+                ufw allow "${port}/${pr}" comment 'Shoes-Proxy' >/dev/null 2>&1
+            done
             ;;
         firewalld)
-            firewall-cmd --zone=public --add-port="${port}/tcp" --permanent >/dev/null 2>&1
-            firewall-cmd --zone=public --add-port="${port}/udp" --permanent >/dev/null 2>&1
+            for pr in "${protos[@]}"; do
+                firewall-cmd --zone=public --add-port="${port}/${pr}" --permanent >/dev/null 2>&1
+            done
             ;;
         nftables)
-            local nft_info
-            nft_info=$(nft list ruleset 2>/dev/null | awk '/^table /{f=$2; t=$3} /hook input/{print f, t; exit}')
-            if [[ -n "$nft_info" ]]; then
-                local fam=$(echo "$nft_info" | awk '{print $1}')
-                local tab=$(echo "$nft_info" | awk '{print $2}')
-                local chn=$(nft list table "$fam" "$tab" 2>/dev/null | awk '/chain /{c=$2} /hook input/{print c; exit}')
-                [[ -z "$chn" ]] && chn="input"
-                nft insert rule "$fam" "$tab" "$chn" tcp dport "$port" counter accept comment \"Shoes-Proxy\" >/dev/null 2>&1
-                nft insert rule "$fam" "$tab" "$chn" udp dport "$port" counter accept comment \"Shoes-Proxy\" >/dev/null 2>&1
-            fi
+            local fam tab chn pr
+            while read -r fam tab chn; do
+                [[ -z "$fam" ]] && continue
+                for pr in "${protos[@]}"; do
+                    if ! nft -a list chain "$fam" "$tab" "$chn" 2>/dev/null | grep -qE "${pr} dport ${port} .*Shoes-Proxy"; then
+                        nft insert rule "$fam" "$tab" "$chn" "$pr" dport "$port" counter accept comment \"Shoes-Proxy\" >/dev/null 2>&1
+                    fi
+                done
+            done < <(nft_list_input_chains)
             ;;
         iptables)
+            local cmd pr
             for cmd in iptables ip6tables; do
                 if command -v "$cmd" >/dev/null 2>&1; then
-                    "$cmd" -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || "$cmd" -I INPUT 1 -p tcp --dport "$port" -j ACCEPT >/dev/null 2>&1
-                    "$cmd" -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || "$cmd" -I INPUT 1 -p udp --dport "$port" -j ACCEPT >/dev/null 2>&1
+                    for pr in "${protos[@]}"; do
+                        "$cmd" -C INPUT -p "$pr" --dport "$port" -j ACCEPT 2>/dev/null || \
+                            "$cmd" -I INPUT 1 -p "$pr" --dport "$port" -j ACCEPT >/dev/null 2>&1
+                    done
                 fi
             done
             ;;
@@ -441,21 +787,17 @@ fw_close_port() {
             firewall-cmd --zone=public --remove-port="${port}/udp" --permanent >/dev/null 2>&1
             ;;
         nftables)
-            local nft_info
-            nft_info=$(nft list ruleset 2>/dev/null | awk '/^table /{f=$2; t=$3} /hook input/{print f, t; exit}')
-            if [[ -n "$nft_info" ]]; then
-                local fam=$(echo "$nft_info" | awk '{print $1}')
-                local tab=$(echo "$nft_info" | awk '{print $2}')
-                local chn=$(nft list table "$fam" "$tab" 2>/dev/null | awk '/chain /{c=$2} /hook input/{print c; exit}')
-                [[ -z "$chn" ]] && chn="input"
-                local handles
+            local fam tab chn handles h
+            while read -r fam tab chn; do
+                [[ -z "$fam" ]] && continue
                 handles=$(nft -a list chain "$fam" "$tab" "$chn" 2>/dev/null | grep -E "dport ${port} .*Shoes-Proxy" | awk '{print $NF}')
                 for h in $handles; do
                     nft delete rule "$fam" "$tab" "$chn" handle "$h" >/dev/null 2>&1
                 done
-            fi
+            done < <(nft_list_input_chains)
             ;;
         iptables)
+            local cmd
             for cmd in iptables ip6tables; do
                 if command -v "$cmd" >/dev/null 2>&1; then
                     while "$cmd" -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null; do
@@ -481,7 +823,22 @@ fw_reload_save() {
             ;;
         nftables)
             if [[ -w /etc/nftables.conf ]] && systemctl is-active --quiet nftables 2>/dev/null; then
-                nft list ruleset > /etc/nftables.conf 2>/dev/null
+                if grep -qiE '^[[:space:]]*include[[:space:]]+' /etc/nftables.conf 2>/dev/null; then
+                    echo -e "${YELLOW}--> 检测到 /etc/nftables.conf 使用了 include 模块化配置，已跳过自动覆写以防破坏原有结构。${RESET}"
+                else
+                    local tmp_nft="/etc/nftables.conf.shoes.tmp.$$"
+                    {
+                        echo "#!/usr/sbin/nft -f"
+                        echo "flush ruleset"
+                        nft list ruleset 2>/dev/null
+                    } > "$tmp_nft"
+                    if nft -c -f "$tmp_nft" >/dev/null 2>&1; then
+                        chmod --reference=/etc/nftables.conf "$tmp_nft" 2>/dev/null || chmod 755 "$tmp_nft"
+                        mv -f "$tmp_nft" /etc/nftables.conf
+                    else
+                        rm -f "$tmp_nft"
+                    fi
+                fi
             fi
             ;;
         iptables)
@@ -493,6 +850,18 @@ fw_reload_save() {
             fi
             ;;
     esac
+}
+
+# 放行当前启用端口（不关闭旧端口，用于先放行后重启阶段）
+fw_open_active_ports() {
+    local fw_type="$1"
+    [[ "$fw_type" == "none" ]] && return 0
+    fw_open_port "$SS_PORT" "$fw_type" "both"
+    fw_open_port "$VLESS_PORT" "$fw_type" "both"
+    fw_open_port "$ANYTLS_PORT" "$fw_type" "both"
+    if [[ "${SOCKS_ENABLED}" == "1" ]] && [[ -n "${SOCKS_PORT}" ]]; then
+        fw_open_port "$SOCKS_PORT" "$fw_type" "tcp"
+    fi
 }
 
 sync_firewall_ports() {
@@ -514,21 +883,18 @@ sync_firewall_ports() {
     fw_type=$(detect_firewall)
 
     if [[ "$fw_type" == "none" ]]; then
-        echo -e "${GREEN}未检测到启用中的拦截型防火墙 (默认策略为全放行)。${RESET}"
-        if command -v iptables >/dev/null 2>&1; then
-            for new_p in "${active_ports[@]}"; do
-                fw_open_port "$new_p" "iptables"
-            done
-            echo -e "${CYAN}--> 已通过 iptables 写入底层端口放行规则 (${active_str})${RESET}"
-        fi
+        echo -e "${GREEN}未检测到启用中的拦截型防火墙 (默认策略为全放行，无需修改规则；如使用云厂商安全组请确保放行 ${active_str})。${RESET}"
         return
     fi
 
     echo -e "${CYAN}--> 检测到活动防火墙: [${fw_type}]，正在同步节点端口放行规则...${RESET}"
 
+    fw_open_active_ports "$fw_type"
+
+    local old_p act_p still_active
     for old_p in "$old_ss" "$old_vless" "$old_anytls" "$old_socks"; do
         [[ -z "$old_p" ]] && continue
-        local still_active=0
+        still_active=0
         for act_p in "${active_ports[@]}"; do
             if [[ "$old_p" == "$act_p" ]]; then
                 still_active=1
@@ -541,44 +907,64 @@ sync_firewall_ports() {
         fi
     done
 
-    for new_p in "${active_ports[@]}"; do
-        fw_open_port "$new_p" "$fw_type"
-    done
-
     fw_reload_save "$fw_type"
-    echo -e "${GREEN}防火墙 (${fw_type}) 已成功放行端口: ${active_str} (TCP/UDP)${RESET}"
+    echo -e "${GREEN}防火墙 (${fw_type}) 已成功放行端口: ${active_str}${RESET}"
 }
 
 # === 强制系统时间同步 ===
 sync_system_time() {
-    echo -e "${YELLOW}--> 正在强制同步服务器时间 (SS-2022 要求时间误差 <30 秒)...${RESET}"
+    echo -e "${YELLOW}--> 正在核验并同步服务器时间 (SS-2022 要求时间误差 <30 秒)...${RESET}"
     if command -v timedatectl >/dev/null 2>&1; then
-        timedatectl set-ntp true >/dev/null 2>&1
+        timedatectl set-ntp true >/dev/null 2>&1 || true
+        if timedatectl status 2>/dev/null | grep -qiE "System clock synchronized:\s*yes|NTP synchronized:\s*yes"; then
+            echo -e "${GREEN}系统时间已同步: $(date)${RESET}"
+            return 0
+        fi
     fi
-    if command -v apt-get >/dev/null 2>&1 && ! command -v chronyc >/dev/null 2>&1; then
-        apt-get update -y >/dev/null 2>&1
-        apt-get install -y chrony >/dev/null 2>&1
+    if ! command -v chronyc >/dev/null 2>&1; then
+        if command -v apt-get >/dev/null 2>&1; then
+            apt-get update -y >/dev/null 2>&1 && apt-get install -y chrony >/dev/null 2>&1 || true
+        elif command -v dnf >/dev/null 2>&1; then
+            dnf install -y chrony >/dev/null 2>&1 || true
+        elif command -v yum >/dev/null 2>&1; then
+            yum install -y chrony >/dev/null 2>&1 || true
+        fi
     fi
     systemctl restart chronyd >/dev/null 2>&1 || systemctl restart chrony >/dev/null 2>&1 || true
     command -v chronyc >/dev/null 2>&1 && chronyc makestep >/dev/null 2>&1 || true
     echo -e "${GREEN}时间同步完成，当前服务器时间: $(date)${RESET}"
 }
 
-# === 加固版智能动态公网 IP 获取 ===
+# === 加固版智能动态公网 IP 获取 (仅使用 HTTPS + 严格校验) ===
+is_valid_ipv4() {
+    local ip="$1"
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    local IFS='.' octets
+    read -ra octets <<< "$ip"
+    local o
+    for o in "${octets[@]}"; do
+        (( 10#$o >= 0 && 10#$o <= 255 )) || return 1
+    done
+    return 0
+}
+
+has_global_ipv6() {
+    ip -6 addr show scope global 2>/dev/null | awk '/inet6/{print $2}' | grep -vqE '^(fc|fd|fe80|::1)'
+}
+
 get_public_ipv4() {
-    local ip=""
+    local ip="" url
     local urls=(
         "https://api-ipv4.ip.sb/ip"
-        "http://ip.sb"
         "https://4.ipw.cn"
         "https://api.ipify.org"
         "https://ipv4.icanhazip.com"
-        "http://checkip.amazonaws.com"
-        "http://ifconfig.me/ip"
+        "https://checkip.amazonaws.com"
+        "https://ifconfig.me/ip"
     )
     for url in "${urls[@]}"; do
         ip=$(curl -fsSL -4 -A "Mozilla/5.0" --connect-timeout 3 --max-time 5 -H "Cache-Control: no-cache" "$url" 2>/dev/null | tr -d '\r\n[:space:]')
-        if [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        if is_valid_ipv4 "$ip"; then
             echo "$ip"
             return 0
         fi
@@ -587,8 +973,8 @@ get_public_ipv4() {
 }
 
 get_public_ipv6() {
-    ip -6 addr show scope global 2>/dev/null | grep -q "inet6" || { echo ""; return 0; }
-    local ip=""
+    has_global_ipv6 || { echo ""; return 0; }
+    local ip="" url
     local urls=(
         "https://api-ipv6.ip.sb/ip"
         "https://6.ipw.cn"
@@ -615,36 +1001,89 @@ extract_link_ipv6() {
 }
 
 save_env_file() {
+    acquire_lock
     mkdir -p "${SHOES_CONF_DIR}"
-    cat > "${SHOES_ENV_FILE}" <<EOF
-UUID="${UUID}"
-PRIVATE_KEY="${PRIVATE_KEY}"
-PUBLIC_KEY="${PUBLIC_KEY}"
-SHID="${SHID}"
-SS_METHOD="${SS_METHOD}"
-SS_PASSWORD="${SS_PASSWORD}"
-VLESS_PORT="${VLESS_PORT}"
-ANYTLS_PORT="${ANYTLS_PORT}"
-SS_PORT="${SS_PORT}"
-HOST_NAME="${HOST_NAME}"
-SNI="${SNI}"
-ANYTLS_SNI="${ANYTLS_SNI}"
-CONNECT_HOST="${CONNECT_HOST}"
-LAST_IPV4="${LAST_IPV4}"
-LAST_IPV6="${LAST_IPV6}"
-SOCKS_ENABLED="${SOCKS_ENABLED:-0}"
-SOCKS_PORT="${SOCKS_PORT}"
-SOCKS_USER="${SOCKS_USER}"
-SOCKS_PASS="${SOCKS_PASS}"
+    local tmp_env="${SHOES_ENV_FILE}.tmp.$$"
+    cat > "$tmp_env" <<EOF
+UUID=$(env_quote "$UUID")
+PRIVATE_KEY=$(env_quote "$PRIVATE_KEY")
+PUBLIC_KEY=$(env_quote "$PUBLIC_KEY")
+SHID=$(env_quote "$SHID")
+SS_METHOD=$(env_quote "$SS_METHOD")
+SS_PASSWORD=$(env_quote "$SS_PASSWORD")
+VLESS_PORT=$(env_quote "$VLESS_PORT")
+ANYTLS_PORT=$(env_quote "$ANYTLS_PORT")
+SS_PORT=$(env_quote "$SS_PORT")
+HOST_NAME=$(env_quote "$HOST_NAME")
+SNI=$(env_quote "$SNI")
+ANYTLS_SNI=$(env_quote "$ANYTLS_SNI")
+ANYTLS_PASS=$(env_quote "${ANYTLS_PASS:-$PUBLIC_KEY}")
+CONNECT_HOST=$(env_quote "$CONNECT_HOST")
+LAST_IPV4=$(env_quote "$LAST_IPV4")
+LAST_IPV6=$(env_quote "$LAST_IPV6")
+SOCKS_ENABLED=$(env_quote "${SOCKS_ENABLED:-0}")
+SOCKS_PORT=$(env_quote "$SOCKS_PORT")
+SOCKS_USER=$(env_quote "$SOCKS_USER")
+SOCKS_PASS=$(env_quote "$SOCKS_PASS")
 EOF
-    chmod 600 "${SHOES_ENV_FILE}" 2>/dev/null || true
+    chmod 600 "$tmp_env"
+    chown root:root "$tmp_env" 2>/dev/null || true
+    mv -f "$tmp_env" "${SHOES_ENV_FILE}"
+    release_lock
 }
 
-# ================== 配置文件写入函数 ==================
+# ================== 证书生成函数 (支持老版 OpenSSL 回退 + 返回码校验) ==================
+generate_self_signed_cert() {
+    local domain="$1"
+    local key_out="${SHOES_CONF_DIR}/key.pem"
+    local cert_out="${SHOES_CONF_DIR}/cert.pem"
+    local tmp_key="${key_out}.tmp.$$"
+    local tmp_cert="${cert_out}.tmp.$$"
+    local tmp_cnf=""
+
+    if ! openssl ecparam -genkey -name prime256v1 -out "$tmp_key" >/dev/null 2>&1; then
+        rm -f "$tmp_key" "$tmp_cert"
+        return 1
+    fi
+
+    if openssl req -new -x509 -days 365 -key "$tmp_key" -out "$tmp_cert" \
+        -subj "/CN=${domain}" -addext "subjectAltName=DNS:${domain}" >/dev/null 2>&1; then
+        :
+    else
+        tmp_cnf=$(mktemp /tmp/shoes_openssl.XXXXXX)
+        cat > "$tmp_cnf" <<EOF
+[req]
+distinguished_name = req_distinguished_name
+x509_extensions = v3_req
+prompt = no
+
+[req_distinguished_name]
+CN = ${domain}
+
+[v3_req]
+subjectAltName = @alt_names
+
+[alt_names]
+DNS.1 = ${domain}
+EOF
+        if ! openssl req -new -x509 -days 365 -key "$tmp_key" -out "$tmp_cert" -config "$tmp_cnf" >/dev/null 2>&1; then
+            rm -f "$tmp_key" "$tmp_cert" "$tmp_cnf"
+            return 1
+        fi
+        rm -f "$tmp_cnf"
+    fi
+
+    mv -f "$tmp_key" "$key_out"
+    mv -f "$tmp_cert" "$cert_out"
+    apply_conf_permissions
+    return 0
+}
+
+# ================== 配置文件写入函数 (原子写入 + YAML 安全转义) ==================
 write_shoes_configs() {
+    acquire_lock
     save_env_file
 
-    # 严谨检测内核 IPv6 协议栈是否启用，并强制确保双栈套接字同时监听 IPv4+IPv6 (bindv6only=0)
     if [[ -f /proc/net/if_inet6 ]] && [[ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null)" != "1" ]]; then
         sysctl -w net.ipv6.bindv6only=0 >/dev/null 2>&1 || true
         BIND_ADDR="[::]"
@@ -652,54 +1091,60 @@ write_shoes_configs() {
         BIND_ADDR="0.0.0.0"
     fi
 
-    cat > "${SHOES_CONF_FILE}" <<EOF
-- address: "${BIND_ADDR}:${SS_PORT}"
+    local anytls_pwd="${ANYTLS_PASS:-$PUBLIC_KEY}"
+    local tmp_conf="${SHOES_CONF_FILE}.tmp.$$"
+
+    cat > "$tmp_conf" <<EOF
+- address: $(yaml_quote "${BIND_ADDR}:${SS_PORT}")
   protocol:
     type: shadowsocks
-    cipher: "${SS_METHOD}"
-    password: "${SS_PASSWORD}"
+    cipher: $(yaml_quote "${SS_METHOD}")
+    password: $(yaml_quote "${SS_PASSWORD}")
     udp_enabled: true
 
-- address: "${BIND_ADDR}:${VLESS_PORT}"
+- address: $(yaml_quote "${BIND_ADDR}:${VLESS_PORT}")
   protocol:
     type: tls
     reality_targets:
-      "${SNI}":
-        private_key: "${PRIVATE_KEY}"
-        short_ids: ["${SHID}"]
-        dest: "${SNI}:443"
+      $(yaml_quote "${SNI}"):
+        private_key: $(yaml_quote "${PRIVATE_KEY}")
+        short_ids: [$(yaml_quote "${SHID}")]
+        dest: $(yaml_quote "${SNI}:443")
         vision: true
         protocol:
           type: vless
-          user_id: "${UUID}"
+          user_id: $(yaml_quote "${UUID}")
           udp_enabled: true
 
-- address: "${BIND_ADDR}:${ANYTLS_PORT}"
+- address: $(yaml_quote "${BIND_ADDR}:${ANYTLS_PORT}")
   protocol:
     type: tls
     tls_targets:
-      "${ANYTLS_SNI}":
-        cert: "${SHOES_CONF_DIR}/cert.pem"
-        key: "${SHOES_CONF_DIR}/key.pem"
+      $(yaml_quote "${ANYTLS_SNI}"):
+        cert: $(yaml_quote "${SHOES_CONF_DIR}/cert.pem")
+        key: $(yaml_quote "${SHOES_CONF_DIR}/key.pem")
         protocol:
           type: anytls
           users:
             - name: anytls
-              password: "${PUBLIC_KEY}"
+              password: $(yaml_quote "${anytls_pwd}")
           udp_enabled: true
 EOF
 
-    # 仅在用户通过独立菜单开启 SOCKS5 时追加，默认不写入
     if [[ "${SOCKS_ENABLED}" == "1" ]] && [[ -n "${SOCKS_PORT}" ]]; then
-        cat >> "${SHOES_CONF_FILE}" <<EOF
+        cat >> "$tmp_conf" <<EOF
 
-- address: "${BIND_ADDR}:${SOCKS_PORT}"
+- address: $(yaml_quote "${BIND_ADDR}:${SOCKS_PORT}")
   protocol:
     type: socks
-    username: "${SOCKS_USER}"
-    password: "${SOCKS_PASS}"
+    username: $(yaml_quote "${SOCKS_USER}")
+    password: $(yaml_quote "${SOCKS_PASS}")
 EOF
     fi
+
+    mv -f "$tmp_conf" "${SHOES_CONF_FILE}"
+    apply_conf_permissions
+    release_lock
 }
 
 # ================== 节点链接生成函数 (支持 URL 编码、动态 IP 与 DDNS) ==================
@@ -707,10 +1152,13 @@ generate_links() {
     local quiet_mode="$1"
     local live_v4="$2"
     local live_v6="$3"
+    local no_probe="${4:-0}"
     local target_host
 
-    [[ -z "$live_v4" ]] && live_v4=$(get_public_ipv4)
-    [[ -z "$live_v6" ]] && live_v6=$(get_public_ipv6)
+    if [[ "$no_probe" != "1" ]]; then
+        [[ -z "$live_v4" ]] && live_v4=$(get_public_ipv4)
+        [[ -z "$live_v6" ]] && live_v6=$(get_public_ipv6)
+    fi
     CACHED_LIVE_V4="$live_v4"
     CACHED_LIVE_V6="$live_v6"
 
@@ -724,7 +1172,7 @@ generate_links() {
     if [[ -n "$live_v6" ]]; then
         LAST_IPV6="$live_v6"
         [[ "$quiet_mode" != "quiet" ]] && echo -e "${GREEN}成功获取最新公网 IPv6: ${LAST_IPV6}${RESET} (仅用于 SS2022 置顶节点)"
-    else
+    elif ! has_global_ipv6; then
         LAST_IPV6=""
     fi
 
@@ -735,33 +1183,36 @@ generate_links() {
         target_host="${LAST_IPV4:-YOUR_IPV4_HERE}"
     fi
 
+    acquire_lock
     [[ -f "${SHOES_ENV_FILE}" ]] && save_env_file
 
-    SS_LINK_BASE=$(echo -n "${SS_METHOD}:${SS_PASSWORD}" | base64 -w 0 | tr -d '\n')
+    SS_LINK_BASE=$(printf "%s" "${SS_METHOD}:${SS_PASSWORD}" | base64 | tr -d '\r\n')
 
-    # 对节点备注名称做标准 URL 编码，确保包含 Emoji/中文/空格时在所有订阅转换器与客户端中不丢字
-    local tag_ss tag_ss_v6 tag_reality tag_anytls
+    local tag_ss tag_ss_v6 tag_reality tag_anytls enc_anytls_pass
     tag_ss=$(urlencode "${HOST_NAME}-SS")
     tag_ss_v6=$(urlencode "${HOST_NAME}-SS-V6")
     tag_reality=$(urlencode "${HOST_NAME}-Reality")
     tag_anytls=$(urlencode "${HOST_NAME}-AnyTLS")
+    enc_anytls_pass=$(urlencode "${ANYTLS_PASS:-$PUBLIC_KEY}")
+
+    local tmp_link="${SHOES_LINK_FILE}.tmp.$$"
 
     # 1. 置顶输出 Shadowsocks-2022 (支持 IPv4/DDNS & IPv6)
-    cat > "${SHOES_LINK_FILE}" <<EOF
+    cat > "$tmp_link" <<EOF
 # ==================== [置顶] Shadowsocks-2022 (${SS_METHOD}) ====================
 # SS2022 (IPv4) — ${HOST_NAME}-SS
 ss://${SS_LINK_BASE}@${target_host}:${SS_PORT}#${tag_ss}
 EOF
 
     if [[ -n "$LAST_IPV6" ]]; then
-        cat >> "${SHOES_LINK_FILE}" <<EOF
+        cat >> "$tmp_link" <<EOF
 # SS2022 (IPv6) — ${HOST_NAME}-SS-V6
 ss://${SS_LINK_BASE}@[${LAST_IPV6}]:${SS_PORT}#${tag_ss_v6}
 EOF
     fi
 
     # 2. 其他协议分组：VLESS-Reality (仅保留 IPv4/DDNS)
-    cat >> "${SHOES_LINK_FILE}" <<EOF
+    cat >> "$tmp_link" <<EOF
 
 # ==================== [分组 1] VLESS-Reality ====================
 # Reality (IPv4) — ${HOST_NAME}-Reality
@@ -769,11 +1220,11 @@ vless://${UUID}@${target_host}:${VLESS_PORT}?encryption=none&flow=xtls-rprx-visi
 EOF
 
     # 3. 其他协议分组：AnyTLS (仅保留 IPv4/DDNS)
-    cat >> "${SHOES_LINK_FILE}" <<EOF
+    cat >> "$tmp_link" <<EOF
 
 # ==================== [分组 2] AnyTLS ====================
 # AnyTLS (IPv4) — ${HOST_NAME}-AnyTLS
-anytls://${PUBLIC_KEY}@${target_host}:${ANYTLS_PORT}?security=tls&sni=${ANYTLS_SNI}&allowInsecure=1&insecure=1&type=tcp#${tag_anytls}
+anytls://${enc_anytls_pass}@${target_host}:${ANYTLS_PORT}?security=tls&sni=${ANYTLS_SNI}&allowInsecure=1&insecure=1&type=tcp#${tag_anytls}
 EOF
 
     # 4. 可选独立扩展：SOCKS5 (仅在开启时追加)
@@ -782,7 +1233,7 @@ EOF
         tag_socks=$(urlencode "${HOST_NAME}-SOCKS5")
         enc_socks_user=$(urlencode "${SOCKS_USER}")
         enc_socks_pass=$(urlencode "${SOCKS_PASS}")
-        cat >> "${SHOES_LINK_FILE}" <<EOF
+        cat >> "$tmp_link" <<EOF
 
 # ==================== [独立开启] SOCKS5 (AI 出口) ====================
 # SOCKS5 (IPv4) — ${HOST_NAME}-SOCKS5
@@ -790,16 +1241,295 @@ socks5://${enc_socks_user}:${enc_socks_pass}@${target_host}:${SOCKS_PORT}#${tag_
 # 连接参数: server=${target_host} | port=${SOCKS_PORT} | user=${SOCKS_USER} | pass=${SOCKS_PASS}
 EOF
     fi
+
+    chmod 600 "$tmp_link"
+    chown root:root "$tmp_link" 2>/dev/null || true
+    mv -f "$tmp_link" "${SHOES_LINK_FILE}"
+    release_lock
+}
+
+# ================== 统一配置预检、平滑应用与自动回滚 ==================
+apply_config_and_restart() {
+    local old_ss="$1"
+    local old_vless="$2"
+    local old_anytls="$3"
+    local old_socks="$4"
+    local include_certs="${5:-0}"
+
+    acquire_lock || return 1
+    local conf_bak="${SHOES_CONF_FILE}.bak.$$"
+    local env_bak="${SHOES_ENV_FILE}.bak.$$"
+    local cert_bak="${SHOES_CONF_DIR}/cert.pem.bak.$$"
+    local key_bak="${SHOES_CONF_DIR}/key.pem.bak.$$"
+
+    [[ -f "${SHOES_CONF_FILE}" ]] && cp -a "${SHOES_CONF_FILE}" "$conf_bak"
+    [[ -f "${SHOES_ENV_FILE}" ]] && cp -a "${SHOES_ENV_FILE}" "$env_bak"
+    if [[ "$include_certs" == "1" ]]; then
+        [[ -f "${SHOES_CONF_DIR}/cert.pem" ]] && cp -a "${SHOES_CONF_DIR}/cert.pem" "$cert_bak"
+        [[ -f "${SHOES_CONF_DIR}/key.pem" ]] && cp -a "${SHOES_CONF_DIR}/key.pem" "$key_bak"
+
+        echo -e "${YELLOW}--> 正在为 AnyTLS (${ANYTLS_SNI}) 重新生成自签 TLS 证书...${RESET}"
+        if ! generate_self_signed_cert "${ANYTLS_SNI}"; then
+            echo -e "${RED}错误：自签 TLS 证书生成失败，已自动回滚原证书与配置！${RESET}"
+            [[ -f "$cert_bak" ]] && mv -f "$cert_bak" "${SHOES_CONF_DIR}/cert.pem"
+            [[ -f "$key_bak" ]] && mv -f "$key_bak" "${SHOES_CONF_DIR}/key.pem"
+            rm -f "$conf_bak" "$env_bak" "$cert_bak" "$key_bak"
+            apply_conf_permissions
+            load_env_file || true
+            release_lock
+            return 1
+        fi
+    fi
+
+    write_shoes_configs
+
+    if ! "${SHOES_BIN}" --dry-run "${SHOES_CONF_FILE}" >/dev/null 2>&1; then
+        echo -e "\n${RED}错误：Shoes 配置预检 (--dry-run) 未通过，已自动回滚以保护现网节点！${RESET}"
+        "${SHOES_BIN}" --dry-run "${SHOES_CONF_FILE}" || true
+        [[ -f "$conf_bak" ]] && mv -f "$conf_bak" "${SHOES_CONF_FILE}"
+        [[ -f "$env_bak" ]] && mv -f "$env_bak" "${SHOES_ENV_FILE}"
+        [[ "$include_certs" == "1" && -f "$cert_bak" ]] && mv -f "$cert_bak" "${SHOES_CONF_DIR}/cert.pem"
+        [[ "$include_certs" == "1" && -f "$key_bak" ]] && mv -f "$key_bak" "${SHOES_CONF_DIR}/key.pem"
+        apply_conf_permissions
+        load_env_file || true
+        release_lock
+        return 1
+    fi
+
+    # 先放行新端口再重启，确保服务启动瞬间新端口已通，且不提前关闭旧端口
+    local fw_type
+    fw_type=$(detect_firewall)
+    fw_open_active_ports "$fw_type"
+
+    systemctl restart shoes
+    sleep 2
+
+    if check_running; then
+        sync_firewall_ports "$old_ss" "$old_vless" "$old_anytls" "$old_socks"
+        rm -f "$conf_bak" "$env_bak" "$cert_bak" "$key_bak"
+        local snap_v4="${LAST_IPV4:-}" snap_v6="${LAST_IPV6:-}"
+        release_lock
+        generate_links "quiet" "$snap_v4" "$snap_v6"
+        return 0
+    else
+        echo -e "\n${RED}错误：Shoes 服务重启失败，正在自动回滚至原配置并恢复服务...${RESET}"
+        [[ -f "$conf_bak" ]] && mv -f "$conf_bak" "${SHOES_CONF_FILE}"
+        [[ -f "$env_bak" ]] && mv -f "$env_bak" "${SHOES_ENV_FILE}"
+        [[ "$include_certs" == "1" && -f "$cert_bak" ]] && mv -f "$cert_bak" "${SHOES_CONF_DIR}/cert.pem"
+        [[ "$include_certs" == "1" && -f "$key_bak" ]] && mv -f "$key_bak" "${SHOES_CONF_DIR}/key.pem"
+        apply_conf_permissions
+
+        # 撤销可能新增的临时端口，恢复旧配置下的端口
+        local new_ss="$SS_PORT" new_vless="$VLESS_PORT" new_anytls="$ANYTLS_PORT" new_socks="$SOCKS_PORT"
+        load_env_file || true
+        if [[ "$fw_type" != "none" ]]; then
+            local np
+            for np in "$new_ss" "$new_vless" "$new_anytls" "$new_socks"; do
+                [[ -z "$np" ]] && continue
+                if [[ "$np" != "$SS_PORT" && "$np" != "$VLESS_PORT" && "$np" != "$ANYTLS_PORT" && "$np" != "$SOCKS_PORT" ]]; then
+                    fw_close_port "$np" "$fw_type"
+                fi
+            done
+            fw_open_active_ports "$fw_type"
+            fw_reload_save "$fw_type"
+        fi
+
+        systemctl restart shoes >/dev/null 2>&1 || true
+        rm -f "$conf_bak" "$env_bak" "$cert_bak" "$key_bak"
+        release_lock
+        return 1
+    fi
 }
 
 # ================== 动态公网 IP 自动巡检与实时同步引擎 ==================
 setup_ip_sync_timer() {
     local quiet_mode="$1"
-    if [[ -f "$SCRIPT_SOURCE" ]] && grep -q "SHOES_CONF_DIR" "$SCRIPT_SOURCE" 2>/dev/null; then
-        cp -f "$SCRIPT_SOURCE" "${IP_SYNC_BIN}"
-        chmod +x "${IP_SYNC_BIN}"
+
+    cat > "${IP_SYNC_BIN}.tmp.$$" <<'SYNC_EOF'
+#!/bin/bash
+# SHOES_IP_SYNC_VER=4.6.4
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
+
+SHOES_CONF_DIR="/etc/shoes"
+SHOES_LINK_FILE="${SHOES_CONF_DIR}/config.txt"
+SHOES_ENV_FILE="${SHOES_CONF_DIR}/.env"
+LOCK_FILE="/run/shoes-manage.lock"
+DEFAULT_SS_METHOD="2022-blake3-aes-256-gcm"
+
+env_quote() {
+    local v="$1"
+    v=$(printf "%s" "$v" | tr -d '\r\n')
+    local esc
+    esc=$(printf "%s\n" "$v" | sed "s/'/'\\\\''/g")
+    printf "'%s'" "$esc"
+}
+
+urlencode() {
+    local LC_ALL=C
+    local str="$1" i c hex out=""
+    for (( i=0; i<${#str}; i++ )); do
+        c="${str:i:1}"
+        case "$c" in
+            [a-zA-Z0-9._~-]) out+="$c" ;;
+            *) printf -v hex '%%%02X' "'$c"; out+="$hex" ;;
+        esac
+    done
+    printf "%s" "$out"
+}
+
+is_valid_ipv4() {
+    local ip="$1"
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+    local IFS='.' octets o
+    read -ra octets <<< "$ip"
+    for o in "${octets[@]}"; do
+        (( 10#$o >= 0 && 10#$o <= 255 )) || return 1
+    done
+    return 0
+}
+
+has_global_ipv6() {
+    ip -6 addr show scope global 2>/dev/null | awk '/inet6/{print $2}' | grep -vqE '^(fc|fd|fe80|::1)'
+}
+
+get_public_ipv4() {
+    local ip="" url
+    for url in "https://api-ipv4.ip.sb/ip" "https://4.ipw.cn" "https://api.ipify.org" "https://ipv4.icanhazip.com" "https://checkip.amazonaws.com" "https://ifconfig.me/ip"; do
+        ip=$(curl -fsSL -4 -A "Mozilla/5.0" --connect-timeout 3 --max-time 5 -H "Cache-Control: no-cache" "$url" 2>/dev/null | tr -d '\r\n[:space:]')
+        if is_valid_ipv4 "$ip"; then echo "$ip"; return 0; fi
+    done
+    echo ""
+}
+
+get_public_ipv6() {
+    has_global_ipv6 || { echo ""; return 0; }
+    local ip="" url
+    for url in "https://api-ipv6.ip.sb/ip" "https://6.ipw.cn" "https://v6.ident.me" "https://ipv6.icanhazip.com" "https://api6.ipify.org"; do
+        ip=$(curl -fsSL -6 -A "Mozilla/5.0" --connect-timeout 3 --max-time 4 -H "Cache-Control: no-cache" "$url" 2>/dev/null | tr -d '\r\n[:space:]')
+        if [[ "$ip" == *":"* ]] && [[ "$ip" =~ ^[0-9a-fA-F:]+$ ]]; then echo "$ip"; return 0; fi
+    done
+    echo ""
+}
+
+[[ ! -f "${SHOES_ENV_FILE}" ]] && exit 0
+
+live_v4=$(get_public_ipv4)
+live_v6=$(get_public_ipv6)
+has_v6_net=0
+has_global_ipv6 && has_v6_net=1
+
+if command -v flock >/dev/null 2>&1; then
+    mkdir -p "$(dirname "$LOCK_FILE")" 2>/dev/null || true
+    exec 200>"$LOCK_FILE"
+    flock -w 30 -x 200 || exit 0
+fi
+
+# shellcheck disable=SC1090
+source "${SHOES_ENV_FILE}"
+[[ -z "$ANYTLS_SNI" ]] && ANYTLS_SNI="cdn.cloudflare.net"
+[[ -z "$ANYTLS_PASS" ]] && ANYTLS_PASS="${PUBLIC_KEY}"
+[[ -z "$SOCKS_ENABLED" ]] && SOCKS_ENABLED="0"
+[[ -z "$SS_METHOD" ]] && SS_METHOD="${DEFAULT_SS_METHOD}"
+
+effective_v6="$live_v6"
+if [[ -z "$live_v6" && "$has_v6_net" -eq 1 && -n "$LAST_IPV6" ]]; then
+    effective_v6="$LAST_IPV6"
+fi
+
+need_regen=0
+if [[ -n "$CONNECT_HOST" ]]; then
+    if [[ ! -f "${SHOES_LINK_FILE}" ]] || [[ "$effective_v6" != "$LAST_IPV6" ]] || [[ -n "$live_v4" && "$live_v4" != "$LAST_IPV4" ]]; then
+        need_regen=1
     fi
-    [[ ! -x "${IP_SYNC_BIN}" ]] && return
+else
+    [[ -z "$live_v4" ]] && exit 0
+    if [[ ! -f "${SHOES_LINK_FILE}" ]] || grep -q "YOUR_IPV4_HERE" "${SHOES_LINK_FILE}" 2>/dev/null || [[ "$live_v4" != "$LAST_IPV4" ]] || [[ "$effective_v6" != "$LAST_IPV6" ]]; then
+        need_regen=1
+    fi
+fi
+
+if [[ "$need_regen" -eq 1 ]]; then
+    old_v4="$LAST_IPV4"
+    old_v6="$LAST_IPV6"
+    [[ -n "$live_v4" ]] && LAST_IPV4="$live_v4"
+    LAST_IPV6="$effective_v6"
+
+    tmp_env="${SHOES_ENV_FILE}.tmp.$$"
+    cat > "$tmp_env" <<EOF
+UUID=$(env_quote "$UUID")
+PRIVATE_KEY=$(env_quote "$PRIVATE_KEY")
+PUBLIC_KEY=$(env_quote "$PUBLIC_KEY")
+SHID=$(env_quote "$SHID")
+SS_METHOD=$(env_quote "$SS_METHOD")
+SS_PASSWORD=$(env_quote "$SS_PASSWORD")
+VLESS_PORT=$(env_quote "$VLESS_PORT")
+ANYTLS_PORT=$(env_quote "$ANYTLS_PORT")
+SS_PORT=$(env_quote "$SS_PORT")
+HOST_NAME=$(env_quote "$HOST_NAME")
+SNI=$(env_quote "$SNI")
+ANYTLS_SNI=$(env_quote "$ANYTLS_SNI")
+ANYTLS_PASS=$(env_quote "$ANYTLS_PASS")
+CONNECT_HOST=$(env_quote "$CONNECT_HOST")
+LAST_IPV4=$(env_quote "$LAST_IPV4")
+LAST_IPV6=$(env_quote "$LAST_IPV6")
+SOCKS_ENABLED=$(env_quote "$SOCKS_ENABLED")
+SOCKS_PORT=$(env_quote "$SOCKS_PORT")
+SOCKS_USER=$(env_quote "$SOCKS_USER")
+SOCKS_PASS=$(env_quote "$SOCKS_PASS")
+EOF
+    chmod 600 "$tmp_env"
+    mv -f "$tmp_env" "${SHOES_ENV_FILE}"
+
+    target_host="${CONNECT_HOST:-${LAST_IPV4:-YOUR_IPV4_HERE}}"
+    SS_LINK_BASE=$(printf "%s" "${SS_METHOD}:${SS_PASSWORD}" | base64 | tr -d '\r\n')
+    tag_ss=$(urlencode "${HOST_NAME}-SS")
+    tag_ss_v6=$(urlencode "${HOST_NAME}-SS-V6")
+    tag_reality=$(urlencode "${HOST_NAME}-Reality")
+    tag_anytls=$(urlencode "${HOST_NAME}-AnyTLS")
+    enc_anytls_pass=$(urlencode "${ANYTLS_PASS}")
+
+    tmp_link="${SHOES_LINK_FILE}.tmp.$$"
+    cat > "$tmp_link" <<EOF
+# ==================== [置顶] Shadowsocks-2022 (${SS_METHOD}) ====================
+# SS2022 (IPv4) — ${HOST_NAME}-SS
+ss://${SS_LINK_BASE}@${target_host}:${SS_PORT}#${tag_ss}
+EOF
+    if [[ -n "$LAST_IPV6" ]]; then
+        cat >> "$tmp_link" <<EOF
+# SS2022 (IPv6) — ${HOST_NAME}-SS-V6
+ss://${SS_LINK_BASE}@[${LAST_IPV6}]:${SS_PORT}#${tag_ss_v6}
+EOF
+    fi
+    cat >> "$tmp_link" <<EOF
+
+# ==================== [分组 1] VLESS-Reality ====================
+# Reality (IPv4) — ${HOST_NAME}-Reality
+vless://${UUID}@${target_host}:${VLESS_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${SNI}&fp=chrome&pbk=${PUBLIC_KEY}&sid=${SHID}&spx=%2F&type=tcp#${tag_reality}
+
+# ==================== [分组 2] AnyTLS ====================
+# AnyTLS (IPv4) — ${HOST_NAME}-AnyTLS
+anytls://${enc_anytls_pass}@${target_host}:${ANYTLS_PORT}?security=tls&sni=${ANYTLS_SNI}&allowInsecure=1&insecure=1&type=tcp#${tag_anytls}
+EOF
+    if [[ "${SOCKS_ENABLED}" == "1" ]] && [[ -n "${SOCKS_PORT}" ]]; then
+        tag_socks=$(urlencode "${HOST_NAME}-SOCKS5")
+        enc_socks_user=$(urlencode "${SOCKS_USER}")
+        enc_socks_pass=$(urlencode "${SOCKS_PASS}")
+        cat >> "$tmp_link" <<EOF
+
+# ==================== [独立开启] SOCKS5 (AI 出口) ====================
+# SOCKS5 (IPv4) — ${HOST_NAME}-SOCKS5
+socks5://${enc_socks_user}:${enc_socks_pass}@${target_host}:${SOCKS_PORT}#${tag_socks}
+# 连接参数: server=${target_host} | port=${SOCKS_PORT} | user=${SOCKS_USER} | pass=${SOCKS_PASS}
+EOF
+    fi
+    chmod 600 "$tmp_link"
+    mv -f "$tmp_link" "${SHOES_LINK_FILE}"
+    logger -t shoes-ip-sync "Dynamic IP updated: IPv4 ${old_v4:-none}->${LAST_IPV4:-none}, IPv6 ${old_v6:-none}->${LAST_IPV6:-none}" 2>/dev/null || true
+fi
+SYNC_EOF
+
+    chmod 755 "${IP_SYNC_BIN}.tmp.$$"
+    mv -f "${IP_SYNC_BIN}.tmp.$$" "${IP_SYNC_BIN}"
 
     cat > "${IP_SYNC_SERVICE}" <<EOF
 [Unit]
@@ -809,7 +1539,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=${IP_SYNC_BIN} --sync-ip
+ExecStart=${IP_SYNC_BIN}
 EOF
 
     cat > "${IP_SYNC_TIMER}" <<EOF
@@ -843,56 +1573,66 @@ sync_dynamic_ip() {
         return 1
     fi
 
-    source "${SHOES_ENV_FILE}"
-    [[ -z "$ANYTLS_SNI" ]] && ANYTLS_SNI="cdn.cloudflare.net"
-
-    if [[ "$mode" != "cron" ]] && check_installed && [[ ! -f "${IP_SYNC_TIMER}" ]]; then
+    if [[ "$mode" != "cron" ]] && check_installed && { [[ ! -f "${IP_SYNC_TIMER}" ]] || [[ ! -x "${IP_SYNC_BIN}" ]] || ! grep -q "^# SHOES_IP_SYNC_VER=${IP_SYNC_VER}$" "${IP_SYNC_BIN}" 2>/dev/null; }; then
         setup_ip_sync_timer "quiet"
     fi
 
     [[ "$mode" == "verbose" ]] && echo -e "\n${YELLOW}--> 正在实时核验当前公网 IPv4 / IPv6 与节点订阅状态...${RESET}"
 
-    local live_v4 live_v6 old_v4 old_v6 need_regen=0 v4_diff=0 v6_diff=0
+    # 先无锁进行网络探测，避免持锁阻塞后台进程
+    local live_v4 live_v6 has_v6_net=0
     live_v4=$(get_public_ipv4)
     live_v6=$(get_public_ipv6)
+    has_global_ipv6 && has_v6_net=1
     CACHED_LIVE_V4="$live_v4"
     CACHED_LIVE_V6="$live_v6"
 
+    acquire_lock
+    load_env_file || { release_lock; return 1; }
+
+    local old_v4 old_v6 effective_v6 need_regen=0 v4_diff=0 v6_diff=0
     old_v4="${LAST_IPV4:-$(extract_link_ipv4)}"
     old_v6="${LAST_IPV6:-$(extract_link_ipv6)}"
 
+    effective_v6="$live_v6"
+    if [[ -z "$live_v6" && "$has_v6_net" -eq 1 && -n "$old_v6" ]]; then
+        effective_v6="$old_v6"
+    fi
+
     if [[ -n "$CONNECT_HOST" ]]; then
-        if [[ ! -f "${SHOES_LINK_FILE}" ]] || [[ "$live_v6" != "$old_v6" ]] || [[ -n "$live_v4" && "$live_v4" != "$LAST_IPV4" ]]; then
-            [[ "$live_v6" != "$old_v6" ]] && v6_diff=1
-            generate_links "quiet" "${live_v4:-$old_v4}" "$live_v6"
+        if [[ ! -f "${SHOES_LINK_FILE}" ]] || [[ "$effective_v6" != "$old_v6" ]] || [[ -n "$live_v4" && "$live_v4" != "$LAST_IPV4" ]]; then
+            [[ "$effective_v6" != "$old_v6" ]] && v6_diff=1
+            generate_links "quiet" "${live_v4:-$old_v4}" "$effective_v6" "1"
             if [[ "$v6_diff" -eq 1 ]]; then
                 SYNC_V6_CHANGED=1
                 SYNC_V6_OLD="$old_v6"
-                logger -t shoes-ip-sync "Dynamic IPv6 updated (DDNS mode): ${old_v6:-none}->${live_v6:-none}" 2>/dev/null || true
+                logger -t shoes-ip-sync "Dynamic IPv6 updated (DDNS mode): ${old_v6:-none}->${effective_v6:-none}" 2>/dev/null || true
             fi
         fi
+        release_lock
         if [[ "$mode" == "verbose" ]]; then
             echo -e "${GREEN}--> 当前 IPv4 节点绑定 DDNS/固定地址: ${CYAN}${CONNECT_HOST}${RESET} ${GRAY}(实时 IPv4: ${live_v4:-未知})${RESET}"
-            [[ -n "$live_v6" ]] && echo -e "${GREEN}--> 当前 IPv6 节点地址 (SS2022): ${CYAN}${live_v6}${RESET}"
+            [[ -n "$effective_v6" ]] && echo -e "${GREEN}--> 当前 IPv6 节点地址 (SS2022): ${CYAN}${effective_v6}${RESET}"
         fi
         return 0
     fi
 
     if [[ -z "$live_v4" ]]; then
+        release_lock
         [[ "$mode" == "verbose" ]] && echo -e "${YELLOW}--> 暂时无法探测外部公网 IPv4，当前保留上次缓存节点信息。${RESET}"
         return 0
     fi
 
     [[ "$live_v4" != "$old_v4" ]] && v4_diff=1
-    [[ "$live_v6" != "$old_v6" ]] && v6_diff=1
+    [[ "$effective_v6" != "$old_v6" ]] && v6_diff=1
 
     if [[ ! -f "${SHOES_LINK_FILE}" ]] || grep -q "YOUR_IPV4_HERE" "${SHOES_LINK_FILE}" 2>/dev/null || [[ "$v4_diff" -eq 1 ]] || [[ "$v6_diff" -eq 1 ]]; then
         need_regen=1
     fi
 
     if [[ "$need_regen" -eq 1 ]]; then
-        generate_links "quiet" "$live_v4" "$live_v6"
-        logger -t shoes-ip-sync "Dynamic IP updated: IPv4 ${old_v4:-none}->${live_v4}, IPv6 ${old_v6:-none}->${live_v6:-none}" 2>/dev/null || true
+        generate_links "quiet" "$live_v4" "$effective_v6" "1"
+        logger -t shoes-ip-sync "Dynamic IP updated: IPv4 ${old_v4:-none}->${live_v4}, IPv6 ${old_v6:-none}->${effective_v6:-none}" 2>/dev/null || true
         if [[ "$v4_diff" -eq 1 ]]; then
             SYNC_V4_CHANGED=1
             SYNC_V4_OLD="$old_v4"
@@ -903,23 +1643,24 @@ sync_dynamic_ip() {
         fi
         if [[ "$mode" == "verbose" ]]; then
             [[ "$v4_diff" -eq 1 ]] && echo -e "${GREEN}--> 检测到动态 IPv4 已变更: ${YELLOW}${old_v4:-未知}${RESET} -> ${CYAN}${live_v4}${RESET}"
-            [[ "$v6_diff" -eq 1 ]] && echo -e "${GREEN}--> 检测到动态 IPv6 已变更: ${YELLOW}${old_v6:-无}${RESET} -> ${CYAN}${live_v6:-无}${RESET}"
-            echo -e "${GREEN}--> 节点订阅链接已自动更新为最新公网 IP (Shoes 0.3.8+ 已自动重置内部 Worker)！${RESET}"
+            [[ "$v6_diff" -eq 1 ]] && echo -e "${GREEN}--> 检测到动态 IPv6 已变更: ${YELLOW}${old_v6:-无}${RESET} -> ${CYAN}${effective_v6:-无}${RESET}"
+            echo -e "${GREEN}--> 节点订阅链接已自动更新为最新公网 IP！${RESET}"
         fi
     else
-        if [[ -z "$LAST_IPV4" ]] || [[ "$LAST_IPV6" != "$live_v6" ]]; then
+        if [[ -z "$LAST_IPV4" ]] || [[ "$LAST_IPV6" != "$effective_v6" ]]; then
             LAST_IPV4="$live_v4"
-            LAST_IPV6="$live_v6"
+            LAST_IPV6="$effective_v6"
             save_env_file
         fi
         if [[ "$mode" == "verbose" ]]; then
-            echo -e "${GREEN}--> 当前公网 IP 未变动 (IPv4: ${CYAN}${live_v4}${GREEN}${live_v6:+ | IPv6: ${CYAN}${live_v6}${GREEN}})，节点已是最新状态。${RESET}"
+            echo -e "${GREEN}--> 当前公网 IP 未变动 (IPv4: ${CYAN}${live_v4}${GREEN}${effective_v6:+ | IPv6: ${CYAN}${effective_v6}${GREEN}})，节点已是最新状态。${RESET}"
         fi
     fi
+    release_lock
     return 0
 }
 
-# ================== 架构检测与无损沙盒原子下载 (适配 v0.3.8 打包结构与多源防限流) ==================
+# ================== 架构检测与无损沙盒原子下载 ==================
 check_arch() {
     case "$(uname -m)" in
         x86_64)
@@ -938,17 +1679,21 @@ check_arch() {
     return 0
 }
 
+is_valid_semver_tag() {
+    [[ "$1" =~ ^[0-9]+\.[0-9]+([.0-9A-Za-z_-]*)$ ]]
+}
+
 get_latest_version() {
     LATEST_VER=""
     GH_DL_PREFIX="https://github.com"
 
-    local loc_ver="" effective_url=""
+    local loc_ver="" effective_url="" flag
     for flag in "-4" ""; do
         loc_ver=$(curl $flag -sS --connect-timeout 6 --max-time 10 -D - -o /dev/null \
             "https://github.com/cfal/shoes/releases/latest" 2>/dev/null \
             | grep -i '^location:' | tail -n 1 | tr -d '\r\n[:space:]' \
             | awk -F'/releases/tag/' '{print $2}' | sed 's/^v//; s/[/?#].*//')
-        if [[ -n "$loc_ver" ]]; then
+        if is_valid_semver_tag "$loc_ver"; then
             LATEST_VER="$loc_ver"
             return 0
         fi
@@ -956,40 +1701,56 @@ get_latest_version() {
         effective_url=$(curl $flag -fsSL --connect-timeout 6 --max-time 10 -o /dev/null -w '%{url_effective}' \
             "https://github.com/cfal/shoes/releases/latest" 2>/dev/null || true)
         if [[ "$effective_url" == *"/releases/tag/"* ]]; then
-            LATEST_VER=$(echo "$effective_url" | awk -F'/releases/tag/' '{print $2}' | sed 's/^v//; s/[/?#].*//' | tr -d '\r\n[:space:]')
-            [[ -n "$LATEST_VER" ]] && return 0
-        fi
-    done
-
-    for flag in "-4" ""; do
-        LATEST_VER=$(curl $flag -fsSL -H "Accept: application/vnd.github+json" -A "eshoes-updater/4.6.2" \
-            --connect-timeout 6 --max-time 10 "https://api.github.com/repos/cfal/shoes/releases/latest" 2>/dev/null \
-            | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v?[^"]+"' | head -n 1 \
-            | sed -E 's/.*"v?([^"]+)"/\1/' | tr -d '\r\n[:space:]')
-        [[ -n "$LATEST_VER" ]] && return 0
-    done
-
-    local mirrors=(
-        "https://ghfast.top/https://github.com"
-        "https://gh-proxy.com/https://github.com"
-    )
-    for m in "${mirrors[@]}"; do
-        effective_url=$(curl -fsSL --connect-timeout 6 --max-time 10 -o /dev/null -w '%{url_effective}' \
-            "${m}/cfal/shoes/releases/latest" 2>/dev/null || true)
-        if [[ "$effective_url" == *"/releases/tag/"* ]]; then
-            LATEST_VER=$(echo "$effective_url" | awk -F'/releases/tag/' '{print $2}' | sed 's/^v//; s/[/?#].*//' | tr -d '\r\n[:space:]')
-            if [[ -n "$LATEST_VER" ]]; then
-                GH_DL_PREFIX="$m"
-                echo -e "${YELLOW}--> GitHub 直连受限，已自动切换至镜像源: ${m%/https://*}${RESET}"
+            loc_ver=$(echo "$effective_url" | awk -F'/releases/tag/' '{print $2}' | sed 's/^v//; s/[/?#].*//' | tr -d '\r\n[:space:]')
+            if is_valid_semver_tag "$loc_ver"; then
+                LATEST_VER="$loc_ver"
                 return 0
             fi
         fi
     done
 
+    for flag in "-4" ""; do
+        loc_ver=$(curl $flag -fsSL -H "Accept: application/vnd.github+json" -A "eshoes-updater/4.6.4" \
+            --connect-timeout 6 --max-time 10 "https://api.github.com/repos/cfal/shoes/releases/latest" 2>/dev/null \
+            | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v?[^"]+"' | head -n 1 \
+            | sed -E 's/.*"v?([^"]+)"/\1/' | tr -d '\r\n[:space:]')
+        if is_valid_semver_tag "$loc_ver"; then
+            LATEST_VER="$loc_ver"
+            return 0
+        fi
+    done
+
+    # 若 GitHub 直连受限，询问用户是否允许使用第三方镜像探测版本与下载
+    if [[ -t 0 ]]; then
+        echo -e "${YELLOW}警告：直连 GitHub 获取最新版本失败。${RESET}"
+        read -r -p "  是否尝试通过第三方代理镜像 (ghfast.top / gh-proxy.com) 获取？[y/N]: " use_mirror
+        if [[ "$use_mirror" =~ ^[yY]$ ]]; then
+            local mirrors=(
+                "https://ghfast.top/https://github.com"
+                "https://gh-proxy.com/https://github.com"
+            )
+            local m
+            for m in "${mirrors[@]}"; do
+                effective_url=$(curl -fsSL --connect-timeout 6 --max-time 10 -o /dev/null -w '%{url_effective}' \
+                    "${m}/cfal/shoes/releases/latest" 2>/dev/null || true)
+                if [[ "$effective_url" == *"/releases/tag/"* ]]; then
+                    loc_ver=$(echo "$effective_url" | awk -F'/releases/tag/' '{print $2}' | sed 's/^v//; s/[/?#].*//' | tr -d '\r\n[:space:]')
+                    if is_valid_semver_tag "$loc_ver"; then
+                        LATEST_VER="$loc_ver"
+                        GH_DL_PREFIX="$m"
+                        echo -e "${YELLOW}--> 已切换至镜像源: ${m%/https://*}${RESET}"
+                        return 0
+                    fi
+                fi
+            done
+        fi
+    fi
+
     echo -e "${RED}无法获取 Shoes 最新版本号，请检查服务器到 GitHub 的网络连接！${RESET}"
     return 1
 }
 
+# 返回码: 0=已成功安装/更新, 2=已是最新版本无需更新, 1=失败
 download_shoes_smart() {
     local force_update="$1"
 
@@ -1008,38 +1769,83 @@ download_shoes_smart() {
     local cur_ver
     cur_ver=$(get_local_version | sed 's/^v//')
     if [[ "$force_update" == "force" ]] && [[ "$cur_ver" == "$LATEST_VER" ]]; then
-        echo -e "${GREEN}当前核心已是最新版本 (v${LATEST_VER})，无需重复下载！${RESET}"
-        return 0
+        echo -e "${GREEN}当前核心已是最新版本 (v${LATEST_VER})，无需重复下载或重启！${RESET}"
+        return 2
     fi
 
-    rm -rf "${TMP_DIR}"
-    mkdir -p "${TMP_DIR}"
+    local work_tmp
+    work_tmp=$(mktemp -d /tmp/shoesdl.XXXXXX)
+
+    # 尝试从 GitHub 直连获取官方校验文件 (若存在则严格校验 SHA256；已切镜像时跳过直连等待)
+    local sums_file="${work_tmp}/sha256sums.txt"
+    local has_sums=0
+    local sum_name
+    if [[ "$GH_DL_PREFIX" == "https://github.com" ]]; then
+        for sum_name in "SHA256SUMS" "sha256sums.txt"; do
+            if curl -fsSL --connect-timeout 5 --max-time 10 -o "$sums_file" \
+                "https://github.com/cfal/shoes/releases/download/v${LATEST_VER}/${sum_name}" 2>/dev/null && [[ -s "$sums_file" ]]; then
+                has_sums=1
+                break
+            fi
+        done
+    fi
 
     local candidate_bin=""
     local variant_label=""
     local dl_prefixes=("${GH_DL_PREFIX}")
-    if [[ "$GH_DL_PREFIX" == "https://github.com" ]]; then
-        dl_prefixes+=(
-            "https://ghfast.top/https://github.com"
-            "https://gh-proxy.com/https://github.com"
-        )
-    fi
 
+    local mirror_asked=0
+    local item pkg_name prefix dl_url pkg_sha256_url expected_sha actual_sha found_bin dl_ok
     for item in "GNU:${GNU_FILE}" "MUSL:${MUSL_FILE}"; do
         variant_label="${item%%:*}"
-        local pkg_name="${item#*:}"
+        pkg_name="${item#*:}"
         echo -e "${YELLOW}--> 尝试下载 ${variant_label} 版本 (v${LATEST_VER})...${RESET}"
 
-        for prefix in "${dl_prefixes[@]}"; do
-            rm -rf "${TMP_DIR:?}"/*
-            local dl_url="${prefix}/cfal/shoes/releases/download/v${LATEST_VER}/${pkg_name}"
-            if curl -4 -fsSL --connect-timeout 10 --max-time 60 --retry 1 -o "${TMP_DIR}/shoes.tar.gz" "$dl_url" 2>/dev/null || \
-               curl -fsSL --connect-timeout 10 --max-time 60 --retry 1 -o "${TMP_DIR}/shoes.tar.gz" "$dl_url" 2>/dev/null || \
-               wget -4 --no-check-certificate --timeout=15 --tries=2 -qO "${TMP_DIR}/shoes.tar.gz" "$dl_url" 2>/dev/null || \
-               wget --no-check-certificate --timeout=15 --tries=2 -qO "${TMP_DIR}/shoes.tar.gz" "$dl_url" 2>/dev/null; then
-                if [[ -s "${TMP_DIR}/shoes.tar.gz" ]] && tar -xzf "${TMP_DIR}/shoes.tar.gz" -C "${TMP_DIR}" 2>/dev/null; then
-                    local found_bin
-                    found_bin=$(find "${TMP_DIR}" -maxdepth 2 -type f -name "shoes" | head -n 1)
+        local idx=0
+        while (( idx < ${#dl_prefixes[@]} )); do
+            prefix="${dl_prefixes[$idx]}"
+            idx=$((idx + 1))
+            dl_ok=0
+
+            rm -f "${work_tmp}/shoes.tar.gz"
+            rm -rf "${work_tmp}/extract"
+            mkdir -p "${work_tmp}/extract"
+            dl_url="${prefix}/cfal/shoes/releases/download/v${LATEST_VER}/${pkg_name}"
+
+            if curl -4 -fsSL --connect-timeout 10 --max-time 60 --retry 1 -o "${work_tmp}/shoes.tar.gz" "$dl_url" 2>/dev/null || \
+               curl -fsSL --connect-timeout 10 --max-time 60 --retry 1 -o "${work_tmp}/shoes.tar.gz" "$dl_url" 2>/dev/null || \
+               { command -v wget >/dev/null 2>&1 && (wget -4 --timeout=15 --tries=2 -qO "${work_tmp}/shoes.tar.gz" "$dl_url" 2>/dev/null || \
+                 wget --timeout=15 --tries=2 -qO "${work_tmp}/shoes.tar.gz" "$dl_url" 2>/dev/null); }; then
+
+                if [[ ! -s "${work_tmp}/shoes.tar.gz" ]]; then
+                    continue
+                fi
+
+                # 校验 SHA256 (若存在官方汇总文件或单文件 .sha256)
+                if [[ "$has_sums" -eq 1 ]] && command -v sha256sum >/dev/null 2>&1; then
+                    expected_sha=$(grep -E "[[:space:]]\*?${pkg_name}$" "$sums_file" | awk '{print $1}' | head -n 1)
+                    if [[ -n "$expected_sha" ]]; then
+                        actual_sha=$(sha256sum "${work_tmp}/shoes.tar.gz" | awk '{print $1}')
+                        if [[ "$actual_sha" != "$expected_sha" ]]; then
+                            echo -e "${RED}警告：${pkg_name} SHA256 校验失败，已丢弃损坏或被篡改的包！${RESET}"
+                            continue
+                        fi
+                    fi
+                elif command -v sha256sum >/dev/null 2>&1; then
+                    pkg_sha256_url="${dl_url}.sha256"
+                    if curl -fsSL --connect-timeout 5 --max-time 8 -o "${work_tmp}/pkg.sha256" "$pkg_sha256_url" 2>/dev/null && [[ -s "${work_tmp}/pkg.sha256" ]]; then
+                        expected_sha=$(awk '{print $1}' "${work_tmp}/pkg.sha256" | head -n 1)
+                        actual_sha=$(sha256sum "${work_tmp}/shoes.tar.gz" | awk '{print $1}')
+                        if [[ -n "$expected_sha" && "$actual_sha" != "$expected_sha" ]]; then
+                            echo -e "${RED}警告：${pkg_name} SHA256 校验失败，已丢弃！${RESET}"
+                            continue
+                        fi
+                    fi
+                fi
+
+                if tar -xzf "${work_tmp}/shoes.tar.gz" -C "${work_tmp}/extract" 2>/dev/null; then
+                    dl_ok=1
+                    found_bin=$(find "${work_tmp}/extract" -maxdepth 2 -type f -name "shoes" | head -n 1)
                     if [[ -n "$found_bin" ]]; then
                         chmod +x "$found_bin"
                         if "$found_bin" --version >/dev/null 2>&1; then
@@ -1049,12 +1855,27 @@ download_shoes_smart() {
                     fi
                 fi
             fi
+
+            # 下载成功但二进制与当前 glibc 不兼容时，直接跳到备选包 (MUSL)，不误报网络失败
+            if [[ "$dl_ok" -eq 1 ]]; then
+                break
+            fi
+
+            # 仅当 GitHub 直连下载真正失败时，征求用户确认是否追加第三方镜像
+            if [[ "$prefix" == "https://github.com" && "$mirror_asked" -eq 0 && -t 0 ]]; then
+                mirror_asked=1
+                echo -e "${YELLOW}GitHub 直连下载 ${pkg_name} 失败。${RESET}"
+                read -r -p "  是否使用第三方镜像源 (ghfast.top / gh-proxy.com) 下载？(无官方校验文件时请谨慎确认) [y/N]: " allow_m
+                if [[ "$allow_m" =~ ^[yY]$ ]]; then
+                    dl_prefixes+=("https://ghfast.top/https://github.com" "https://gh-proxy.com/https://github.com")
+                fi
+            fi
         done
         echo -e "${YELLOW}${variant_label} 版本不可用或运行环境不匹配，正在尝试备选包...${RESET}"
     done
 
     if [[ -z "$candidate_bin" ]]; then
-        rm -rf "${TMP_DIR}"
+        rm -rf "$work_tmp"
         echo -e "${RED}严重错误：新版本下载或运行校验失败！已保留原有核心不受影响。${RESET}"
         return 1
     fi
@@ -1063,80 +1884,113 @@ download_shoes_smart() {
         if ! "$candidate_bin" --dry-run "${SHOES_CONF_FILE}" >/dev/null 2>&1; then
             echo -e "${RED}警告：新核心 (v${LATEST_VER}) 对现有 config.yaml 预检 (--dry-run) 未通过！已中止替换以保护现网节点：${RESET}"
             "$candidate_bin" --dry-run "${SHOES_CONF_FILE}" || true
-            rm -rf "${TMP_DIR}"
+            rm -rf "$work_tmp"
             return 1
         fi
     fi
 
+    [[ -f "${SHOES_BIN}" ]] && cp -a "${SHOES_BIN}" "${SHOES_BIN}.bak" 2>/dev/null || true
     install -m 755 "$candidate_bin" "${SHOES_BIN}.new" && mv -f "${SHOES_BIN}.new" "${SHOES_BIN}"
-    rm -rf "${TMP_DIR}"
+    rm -rf "$work_tmp"
     echo -e "${GREEN}${variant_label} 版本部署并通过校验！当前核心版本: $(get_local_version)${RESET}"
     return 0
 }
 
-# ================== 核心安装逻辑 (默认行为保持完全不变) ==================
+# ================== 核心安装逻辑 ==================
 install_shoes() {
     local install_mode="$1"
+
+    if [[ "$install_mode" == "new" ]] && check_installed; then
+        echo -e "\n${YELLOW}警告：检测到本机已安装 Shoes，全新安装将覆盖所有现有端口、密钥与订阅链接！${RESET}"
+        read -r -p "  确认继续全新安装？[y/N]: " confirm_reinstall
+        if [[ ! "$confirm_reinstall" =~ ^[yY]$ ]]; then
+            echo -e "${GREEN}已取消全新安装。${RESET}"
+            return 0
+        fi
+    fi
+
     clear
     echo -e "${LINE_HEAVY}"
     echo -e "  ${CYAN}开始部署 E-Shoes 代理节点${RESET}"
     echo -e "${LINE_HEAVY}"
-    
+
     sync_system_time
     if ! download_shoes_smart "normal"; then
         echo -e "${RED}核心准备失败，已中止安装流程。${RESET}"
         return 1
     fi
+    rm -f "${SHOES_BIN}.bak"
+
+    ensure_shoes_user || true
     mkdir -p "${SHOES_CONF_DIR}"
 
-    local OLD_SS_PORT=""
-    local OLD_VLESS_PORT=""
-    local OLD_ANYTLS_PORT=""
-    local OLD_SOCKS_PORT=""
+    local OLD_SS_PORT="" OLD_VLESS_PORT="" OLD_ANYTLS_PORT="" OLD_SOCKS_PORT=""
     if [[ -f "${SHOES_ENV_FILE}" ]]; then
-        OLD_SS_PORT=$(grep '^SS_PORT=' "${SHOES_ENV_FILE}" | awk -F'"' '{print $2}')
-        OLD_VLESS_PORT=$(grep '^VLESS_PORT=' "${SHOES_ENV_FILE}" | awk -F'"' '{print $2}')
-        OLD_ANYTLS_PORT=$(grep '^ANYTLS_PORT=' "${SHOES_ENV_FILE}" | awk -F'"' '{print $2}')
-        OLD_SOCKS_PORT=$(grep '^SOCKS_PORT=' "${SHOES_ENV_FILE}" | awk -F'"' '{print $2}')
+        OLD_SS_PORT=$(get_env_val "SS_PORT")
+        OLD_VLESS_PORT=$(get_env_val "VLESS_PORT")
+        OLD_ANYTLS_PORT=$(get_env_val "ANYTLS_PORT")
+        OLD_SOCKS_PORT=$(get_env_val "SOCKS_PORT")
     fi
 
     if [[ "$install_mode" == "keep" ]] && [[ -f "${SHOES_ENV_FILE}" ]] && [[ -f "${SHOES_CONF_FILE}" ]]; then
         echo -e "${GREEN}--> 正在读取现有配置文件，检查端口、算法与节点信息...${RESET}"
-        source "${SHOES_ENV_FILE}"
-        
-        if [[ -z "$PRIVATE_KEY" ]]; then
-            PRIVATE_KEY=$(grep 'private_key:' "${SHOES_CONF_FILE}" | head -n 1 | awk -F'"' '{print $2}')
+        load_env_file
+
+        if [[ -z "$PRIVATE_KEY" || -z "$PUBLIC_KEY" ]]; then
+            [[ -z "$PRIVATE_KEY" ]] && PRIVATE_KEY=$(grep 'private_key:' "${SHOES_CONF_FILE}" | head -n 1 | awk -F"['\"]" '{print $2}')
+            if [[ -z "$PRIVATE_KEY" || -z "$PUBLIC_KEY" ]]; then
+                echo -e "${YELLOW}--> 检测到 Reality 密钥残缺，已自动重新生成密钥对！${RESET}"
+                local kp
+                kp=$("${SHOES_BIN}" generate-reality-keypair 2>/dev/null)
+                PRIVATE_KEY=$(echo "$kp" | grep -i "private key" | awk '{print $NF}')
+                PUBLIC_KEY=$(echo "$kp" | grep -i "public key" | awk '{print $NF}')
+                if [[ -z "$PRIVATE_KEY" || -z "$PUBLIC_KEY" ]]; then
+                    echo -e "${RED}严重错误：generate-reality-keypair 重新生成密钥失败！${RESET}"
+                    return 1
+                fi
+            fi
+        fi
+        if [[ -z "$UUID" ]]; then
+            UUID=$(cat /proc/sys/kernel/random/uuid)
+            echo -e "${YELLOW}--> 检测到 UUID 缺失，已自动重新生成！${RESET}"
+        fi
+        if [[ -z "$SHID" ]]; then
+            SHID=$(openssl rand -hex 8)
+            echo -e "${YELLOW}--> 检测到 Short ID 缺失，已自动重新生成！${RESET}"
         fi
         [[ -z "$HOST_NAME" ]] && HOST_NAME=$(hostname)
-        [[ -z "$SS_METHOD" ]] && SS_METHOD="${DEFAULT_SS_METHOD}"
-        [[ -z "$SOCKS_ENABLED" ]] && SOCKS_ENABLED="0"
+        [[ -z "$HOST_NAME" ]] && HOST_NAME="ShoeServer"
+
+        if [[ -z "$ANYTLS_PASS" ]]; then
+            ANYTLS_PASS="${PUBLIC_KEY}"
+        fi
 
         if ! is_valid_ss2022_key "$SS_METHOD" "$SS_PASSWORD"; then
             SS_PASSWORD=$(generate_ss2022_key "$SS_METHOD")
-            echo -e "${YELLOW}--> 检测到原 SS-2022 密钥长度与 ${SS_METHOD} 不匹配，已自动重新生成合规密钥！${RESET}"
+            echo -e "${YELLOW}--> 检测到原 SS-2022 密钥长度或格式与 ${SS_METHOD} 不匹配，已自动重新生成合规密钥！${RESET}"
         fi
-        
-        if [[ -z "$VLESS_PORT" ]] || [[ "$VLESS_PORT" -lt "$PORT_MIN" ]]; then
+
+        if ! is_valid_port "$VLESS_PORT"; then
             VLESS_PORT=$(pick_vless_port)
-            echo -e "${YELLOW}--> 检测到原 VLESS 端口 <= 20300，已自动迁移至: ${VLESS_PORT}${RESET}"
+            echo -e "${YELLOW}--> 检测到原 VLESS 端口无效或超出范围，已自动迁移至: ${VLESS_PORT}${RESET}"
         fi
-        if [[ -z "$SS_PORT" ]] || [[ "$SS_PORT" -lt "$PORT_MIN" ]] || [[ "$SS_PORT" == "$VLESS_PORT" ]]; then
+        if ! is_valid_port "$SS_PORT" || [[ "$SS_PORT" == "$VLESS_PORT" ]]; then
             while true; do
                 SS_PORT=$(pick_random_port)
                 [[ "$SS_PORT" != "$VLESS_PORT" ]] && break
             done
-            echo -e "${YELLOW}--> 检测到原 SS2022 端口 <= 20300，已自动迁移至: ${SS_PORT}${RESET}"
+            echo -e "${YELLOW}--> 检测到原 SS2022 端口无效或冲突，已自动迁移至: ${SS_PORT}${RESET}"
         fi
-        if [[ -z "$ANYTLS_PORT" ]] || [[ "$ANYTLS_PORT" -lt "$PORT_MIN" ]] || [[ "$ANYTLS_PORT" == "$VLESS_PORT" ]] || [[ "$ANYTLS_PORT" == "$SS_PORT" ]]; then
+        if ! is_valid_port "$ANYTLS_PORT" || [[ "$ANYTLS_PORT" == "$VLESS_PORT" ]] || [[ "$ANYTLS_PORT" == "$SS_PORT" ]]; then
             while true; do
                 ANYTLS_PORT=$(pick_random_port)
                 [[ "$ANYTLS_PORT" != "$VLESS_PORT" ]] && [[ "$ANYTLS_PORT" != "$SS_PORT" ]] && break
             done
-            echo -e "${YELLOW}--> 检测到原 AnyTLS 端口 <= 20300，已自动迁移至: ${ANYTLS_PORT}${RESET}"
+            echo -e "${YELLOW}--> 检测到原 AnyTLS 端口无效或冲突，已自动迁移至: ${ANYTLS_PORT}${RESET}"
         fi
 
         if [[ "$SOCKS_ENABLED" == "1" ]]; then
-            if [[ -z "$SOCKS_PORT" ]] || [[ "$SOCKS_PORT" -lt "$PORT_MIN" ]] || [[ "$SOCKS_PORT" == "$VLESS_PORT" ]] || [[ "$SOCKS_PORT" == "$SS_PORT" ]] || [[ "$SOCKS_PORT" == "$ANYTLS_PORT" ]]; then
+            if ! is_valid_port "$SOCKS_PORT" || [[ "$SOCKS_PORT" == "$VLESS_PORT" ]] || [[ "$SOCKS_PORT" == "$SS_PORT" ]] || [[ "$SOCKS_PORT" == "$ANYTLS_PORT" ]]; then
                 while true; do
                     SOCKS_PORT=$(pick_random_port)
                     [[ "$SOCKS_PORT" != "$VLESS_PORT" ]] && [[ "$SOCKS_PORT" != "$SS_PORT" ]] && [[ "$SOCKS_PORT" != "$ANYTLS_PORT" ]] && break
@@ -1152,11 +2006,12 @@ install_shoes() {
             SNI="www.apple.com"
             echo -e "${YELLOW}--> 已自动将旧的 Reality SNI (icloud.com) 升级为 ${SNI}${RESET}"
         fi
-        
+
         SKIP_CERT=0
         ANYTLS_SNI=$(normalize_and_validate_sni "$ANYTLS_SNI" || echo "")
         if [[ -z "$ANYTLS_SNI" ]] || [[ "$ANYTLS_SNI" == "icloud.com" ]] || [[ "$ANYTLS_SNI" == "$SNI" ]]; then
             ANYTLS_SNI="cdn.cloudflare.net"
+            [[ "$ANYTLS_SNI" == "$SNI" ]] && ANYTLS_SNI="ajax.cloudflare.com"
             echo -e "${YELLOW}--> 已分离 AnyTLS 自签证书域名为 ${ANYTLS_SNI}，即将重新生成证书...${RESET}"
             SKIP_CERT=0
         elif [[ -f "${SHOES_CONF_DIR}/cert.pem" ]] && [[ -f "${SHOES_CONF_DIR}/key.pem" ]]; then
@@ -1167,23 +2022,22 @@ install_shoes() {
         if [[ "$install_mode" == "keep" ]]; then
             echo -e "${RED}警告：未检测到完整的旧配置环境，将自动执行全新安装！${RESET}"
         fi
-        
+
         echo -e "${YELLOW}--> 正在生成全新的安全密钥与端口 (全部锁定在 ${PORT_MIN}-${PORT_MAX})...${RESET}"
         HOST_NAME=$(hostname)
         [[ -z "$HOST_NAME" ]] && HOST_NAME="ShoeServer"
-        
+
         SNI="www.apple.com"
         ANYTLS_SNI="cdn.cloudflare.net"
         CONNECT_HOST=""
         LAST_IPV4=""
         LAST_IPV6=""
-        # 默认安装不开启 SOCKS5
         SOCKS_ENABLED="0"
         SOCKS_PORT=""
         SOCKS_USER=""
         SOCKS_PASS=""
 
-        systemctl stop shoes >/dev/null 2>&1
+        systemctl stop shoes >/dev/null 2>&1 || true
 
         VLESS_PORT=$(pick_vless_port)
         while true; do
@@ -1196,10 +2050,15 @@ install_shoes() {
         done
 
         UUID=$(cat /proc/sys/kernel/random/uuid)
-        KEYPAIR=$("${SHOES_BIN}" generate-reality-keypair)
+        KEYPAIR=$("${SHOES_BIN}" generate-reality-keypair 2>/dev/null)
         PRIVATE_KEY=$(echo "$KEYPAIR" | grep -i "private key" | awk '{print $NF}')
         PUBLIC_KEY=$(echo "$KEYPAIR" | grep -i "public key" | awk '{print $NF}')
+        if [[ -z "$PRIVATE_KEY" || -z "$PUBLIC_KEY" ]]; then
+            echo -e "${RED}严重错误：generate-reality-keypair 生成密钥失败！${RESET}"
+            return 1
+        fi
         SHID=$(openssl rand -hex 8)
+        ANYTLS_PASS=$(generate_anytls_pass)
 
         SS_METHOD="${DEFAULT_SS_METHOD}"
         SS_PASSWORD=$(generate_ss2022_key "$SS_METHOD")
@@ -1208,9 +2067,10 @@ install_shoes() {
 
     if [[ "$SKIP_CERT" -eq 0 ]]; then
         echo -e "${YELLOW}--> 正在生成包含 SAN 扩展的自签 TLS 证书 (365天标准周期)...${RESET}"
-        openssl ecparam -genkey -name prime256v1 -out "${SHOES_CONF_DIR}/key.pem"
-        openssl req -new -x509 -days 365 -key "${SHOES_CONF_DIR}/key.pem" -out "${SHOES_CONF_DIR}/cert.pem" -subj "/CN=${ANYTLS_SNI}" -addext "subjectAltName=DNS:${ANYTLS_SNI}" >/dev/null 2>&1
-        chmod 600 "${SHOES_CONF_DIR}/key.pem" 2>/dev/null || true
+        if ! generate_self_signed_cert "${ANYTLS_SNI}"; then
+            echo -e "${RED}错误：自签 TLS 证书生成失败！${RESET}"
+            return 1
+        fi
     fi
 
     echo -e "${YELLOW}--> 正在检测服务器网络栈环境并写入配置...${RESET}"
@@ -1222,27 +2082,7 @@ install_shoes() {
     fi
 
     sync_firewall_ports "$OLD_SS_PORT" "$OLD_VLESS_PORT" "$OLD_ANYTLS_PORT" "$OLD_SOCKS_PORT"
-
-    cat > "${SYSTEMD_FILE}" <<EOF
-[Unit]
-Description=Shoes Proxy Server
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=root
-WorkingDirectory=${SHOES_CONF_DIR}
-Environment="RUST_LOG=error,shoes::tcp::tcp_server=off"
-ExecStartPre=${SHOES_BIN} --dry-run ${SHOES_CONF_FILE}
-ExecStart=${SHOES_BIN} ${SHOES_CONF_FILE}
-Restart=on-failure
-RestartSec=3
-LimitNOFILE=1048576
-
-[Install]
-WantedBy=multi-user.target
-EOF
+    write_systemd_service
 
     echo -e "${YELLOW}--> 正在优化系统级文件描述符与网络参数 (独立配置文件，不冲突全局 BBR)...${RESET}"
     mkdir -p /etc/security/limits.d /etc/sysctl.d
@@ -1265,9 +2105,16 @@ net.ipv4.tcp_fin_timeout = 30
 net.ipv4.tcp_max_tw_buckets = 32768
 net.ipv4.tcp_tw_reuse = 1
 EOF
+    if [[ "$BIND_ADDR" == "[::]" ]]; then
+        echo "net.ipv6.bindv6only = 0" >> "${SYSCTL_CONF}"
+    fi
     sysctl --system >/dev/null 2>&1
+    if [[ "$BIND_ADDR" == "[::]" ]] && [[ "$(sysctl -n net.ipv6.bindv6only 2>/dev/null)" == "1" ]]; then
+        sysctl -w net.ipv6.bindv6only=0 >/dev/null 2>&1 || true
+        echo -e "${YELLOW}注意：检测到更高优先级的 sysctl 配置覆盖了 net.ipv6.bindv6only=1，已临时重置为 0 (请检查 /etc/sysctl.d/99-*.conf)。${RESET}"
+    fi
 
-    echo -e "${YELLOW}--> 正在注册并启动系统服务...${RESET}"
+    echo -e "${YELLOW}--> 正在注册并启动系统服务 (运行身份: $(get_service_user))...${RESET}"
     systemctl daemon-reload
     systemctl enable shoes >/dev/null 2>&1
     systemctl restart shoes
@@ -1277,7 +2124,7 @@ EOF
         echo -e "${YELLOW}--> 正在生成节点订阅链接 (VLESS/AnyTLS 仅保留 IPv4)...${RESET}"
         generate_links
         setup_ip_sync_timer
-        
+
         echo -e "\n${GREEN}Shoes 部署完成！当前分配端口均在 20300 之后：${RESET}"
         echo -e "  - ${CYAN}SS-2022 端口:${RESET} ${SS_PORT} (${SS_METHOD} | IPv4 & IPv6)"
         echo -e "  - ${CYAN}VLESS 端口:${RESET}   ${VLESS_PORT} (仅 IPv4)"
@@ -1285,7 +2132,7 @@ EOF
         if [[ "$SOCKS_ENABLED" == "1" ]] && [[ -n "$SOCKS_PORT" ]]; then
             echo -e "  - ${CYAN}SOCKS5 端口:${RESET}  ${SOCKS_PORT} (已保留独立开启状态)"
         fi
-        
+
         echo -e "${LINE_LIGHT}"
         cat "${SHOES_LINK_FILE}"
         echo -e "${LINE_LIGHT}"
@@ -1306,7 +2153,7 @@ prompt_single_port() {
     local input_port=""
 
     while true; do
-        read -p "  请输入新的 ${proto_name} 端口 [范围 ${PORT_MIN}-${PORT_MAX}，直接回车则随机分配]: " input_port
+        read -r -p "  请输入新的 ${proto_name} 端口 [范围 ${PORT_MIN}-${PORT_MAX}，直接回车则随机分配]: " input_port
         if [[ -z "$input_port" ]]; then
             while true; do
                 if [[ "$is_vless" == "1" ]]; then
@@ -1323,7 +2170,7 @@ prompt_single_port() {
             echo -e "  ${GREEN}--> 已随机分配新端口: ${input_port}${RESET}"
             NEW_PORT_RESULT="$input_port"
             return 0
-        elif [[ "$input_port" =~ ^[0-9]+$ ]] && [[ "$input_port" -ge "$PORT_MIN" ]] && [[ "$input_port" -le "$PORT_MAX" ]]; then
+        elif is_valid_port "$input_port"; then
             if [[ "$input_port" == "$other_p1" ]] || [[ "$input_port" == "$other_p2" ]] || { [[ -n "$other_p3" ]] && [[ "$input_port" == "$other_p3" ]]; }; then
                 echo -e "  ${RED}错误：该端口已与其他协议端口冲突，请换一个！${RESET}"
             elif [[ "$input_port" != "$current_port" ]] && is_port_used "$input_port"; then
@@ -1345,10 +2192,8 @@ change_ports_menu() {
         return
     fi
 
-    source "${SHOES_ENV_FILE}"
-    [[ -z "$ANYTLS_SNI" ]] && ANYTLS_SNI="cdn.cloudflare.net"
-
     while true; do
+        load_env_file
         clear
         local fw_status active_socks_p=""
         fw_status=$(detect_firewall)
@@ -1389,7 +2234,6 @@ change_ports_menu() {
                 ;;
             4)
                 echo -e "\n${YELLOW}--> 正在随机重新分配所有协议端口 (20301-60000)...${RESET}"
-                systemctl stop shoes >/dev/null 2>&1
                 while true; do
                     VLESS_PORT=$(pick_vless_port)
                     { [[ -z "$active_socks_p" ]] || [[ "$VLESS_PORT" != "$active_socks_p" ]]; } && break
@@ -1413,14 +2257,8 @@ change_ports_menu() {
                 ;;
         esac
 
-        echo -e "\n${YELLOW}--> 正在写入新端口配置并重启 Shoes 服务...${RESET}"
-        write_shoes_configs
-        sync_firewall_ports "$old_ss" "$old_vless" "$old_anytls" "$active_socks_p"
-        systemctl restart shoes
-        sleep 2
-
-        if check_running; then
-            generate_links
+        echo -e "\n${YELLOW}--> 正在验证新端口配置并平滑重启 Shoes 服务...${RESET}"
+        if apply_config_and_restart "$old_ss" "$old_vless" "$old_anytls" "$active_socks_p"; then
             echo -e "${GREEN}端口修改成功并已生效！最新端口信息：${RESET}"
             echo -e "  - ${CYAN}SS-2022 端口:${RESET} ${SS_PORT}"
             echo -e "  - ${CYAN}VLESS 端口:${RESET}   ${VLESS_PORT}"
@@ -1428,8 +2266,6 @@ change_ports_menu() {
             echo -e "${LINE_LIGHT}"
             cat "${SHOES_LINK_FILE}"
             echo -e "${LINE_LIGHT}"
-        else
-            echo -e "${RED}服务重启失败，请检查端口冲突或系统日志！${RESET}"
         fi
         echo "" && read -n 1 -s -r -p "按任意键继续..."
     done
@@ -1453,42 +2289,50 @@ print_socks5_info() {
     echo -e "  ${GRAY}密码       :${RESET} ${GREEN}${SOCKS_PASS}${RESET}"
     echo -e "  ${GRAY}通用链接   :${RESET} ${YELLOW}socks5://${enc_user}:${enc_pass}@${target_host}:${SOCKS_PORT}#${tag_socks}${RESET}"
     echo -e "${LINE_LIGHT}"
+    local q_proxy
+    q_proxy=$(env_quote "${SOCKS_USER}:${SOCKS_PASS}@${target_host}:${SOCKS_PORT}")
     echo -e "  ${GRAY}快速测试命令 (在其他机器/本地执行):${RESET}"
-    echo -e "  ${WHITE}curl --socks5-hostname \"${SOCKS_USER}:${SOCKS_PASS}@${target_host}:${SOCKS_PORT}\" https://api.ipify.org${RESET}"
+    echo -e "  ${WHITE}curl --socks5-hostname ${q_proxy} https://api.ipify.org${RESET}"
     echo -e "${LINE_LIGHT}"
+}
+
+prompt_socks_credentials() {
+    local cur_u="$1"
+    local def_user def_pass in_user in_pass
+    def_user=$(generate_socks_user)
+    def_pass=$(generate_socks_pass)
+
+    while true; do
+        if [[ -n "$cur_u" ]]; then
+            read -r -p "  请输入新的 SOCKS5 用户名 [当前: ${cur_u}，直接回车随机生成 ${def_user}]: " in_user
+        else
+            read -r -p "  请输入 SOCKS5 用户名 [直接回车使用随机 ${def_user}]: " in_user
+        fi
+        [[ -z "$in_user" ]] && { in_user="$def_user"; break; }
+        if [[ "$in_user" =~ [[:space:]] ]]; then
+            echo -e "  ${RED}错误：用户名不能包含空格或换行符，请重新输入！${RESET}"
+            continue
+        fi
+        break
+    done
+
+    while true; do
+        read -r -p "  请输入 SOCKS5 密码 [直接回车使用随机高强度密码]: " in_pass
+        [[ -z "$in_pass" ]] && { in_pass="$def_pass"; break; }
+        if [[ "$in_pass" =~ [[:space:]] ]]; then
+            echo -e "  ${RED}错误：密码不能包含空格或换行符，请重新输入！${RESET}"
+            continue
+        fi
+        break
+    done
+
+    SOCKS_USER="$in_user"
+    SOCKS_PASS="$in_pass"
 }
 
 apply_socks5_changes() {
     local old_socks_port="$1"
-    local conf_bak="${SHOES_CONF_FILE}.socks.bak"
-    local env_bak="${SHOES_ENV_FILE}.socks.bak"
-
-    cp -a "${SHOES_CONF_FILE}" "${conf_bak}" 2>/dev/null || true
-    cp -a "${SHOES_ENV_FILE}" "${env_bak}" 2>/dev/null || true
-
-    write_shoes_configs
-
-    if ! "${SHOES_BIN}" --dry-run "${SHOES_CONF_FILE}" >/dev/null 2>&1; then
-        echo -e "\n${RED}错误：Shoes 配置预检 (--dry-run) 未通过，已自动回滚以保护现有节点！${RESET}"
-        "${SHOES_BIN}" --dry-run "${SHOES_CONF_FILE}" || true
-        [[ -f "${conf_bak}" ]] && mv -f "${conf_bak}" "${SHOES_CONF_FILE}"
-        [[ -f "${env_bak}" ]] && mv -f "${env_bak}" "${SHOES_ENV_FILE}"
-        source "${SHOES_ENV_FILE}"
-        return 1
-    fi
-
-    rm -f "${conf_bak}" "${env_bak}"
-    sync_firewall_ports "$SS_PORT" "$VLESS_PORT" "$ANYTLS_PORT" "$old_socks_port"
-    systemctl restart shoes
-    sleep 2
-
-    if check_running; then
-        generate_links "quiet"
-        return 0
-    else
-        echo -e "\n${RED}错误：Shoes 服务重启异常，请通过实时日志排查！${RESET}"
-        return 1
-    fi
+    apply_config_and_restart "$SS_PORT" "$VLESS_PORT" "$ANYTLS_PORT" "$old_socks_port"
 }
 
 socks5_menu() {
@@ -1499,9 +2343,7 @@ socks5_menu() {
     fi
 
     while true; do
-        source "${SHOES_ENV_FILE}"
-        [[ -z "$ANYTLS_SNI" ]] && ANYTLS_SNI="cdn.cloudflare.net"
-        [[ -z "$SOCKS_ENABLED" ]] && SOCKS_ENABLED="0"
+        load_env_file
 
         clear
         local s5_stat_disp s5_port_disp s5_auth_disp
@@ -1521,7 +2363,7 @@ socks5_menu() {
         print_kv_2col "${GRAY}当前状态 :${RESET} ${s5_stat_disp}" "${GRAY}监听端口 :${RESET} ${s5_port_disp}"
         echo -e "  ${GRAY}鉴权凭据 :${RESET} ${s5_auth_disp}"
         echo -e "${LINE_LIGHT}"
-        echo -e "  ${CYAN}1.${RESET} ${WHITE}开启 SOCKS5 节点${RESET}      ${GRAY}— 一键启用并自动放行端口 (支持自定义或随机)${RESET}"
+        echo -e "  ${CYAN}1.${RESET} ${WHITE}开启 SOCKS5 节点${RESET}      ${GRAY}— 一键启用并自动放行 TCP 端口${RESET}"
         echo -e "  ${CYAN}2.${RESET} ${WHITE}关闭 SOCKS5 节点${RESET}      ${GRAY}— 停用 SOCKS5 并收回端口防火墙规则${RESET}"
         echo -e "  ${CYAN}3.${RESET} ${WHITE}修改 SOCKS5 端口${RESET}      ${GRAY}— 单独更换监听端口并同步防火墙${RESET}"
         echo -e "  ${CYAN}4.${RESET} ${WHITE}修改 / 重置账号密码${RESET}   ${GRAY}— 自定义或一键随机生成新鉴权凭据${RESET}"
@@ -1541,28 +2383,16 @@ socks5_menu() {
                     continue
                 fi
 
-                echo ""
+                echo -e "\n${YELLOW}安全提示：原生 SOCKS5 为明文鉴权与传输协议，不建议直接暴露在不受信任的公网环境长期转发敏感流量。${RESET}"
                 prompt_single_port "SOCKS5" "" "$SS_PORT" "$VLESS_PORT" "0" "$ANYTLS_PORT"
                 local new_s5_port="$NEW_PORT_RESULT"
 
-                local def_user def_pass in_user in_pass
-                def_user=$(generate_socks_user)
-                def_pass=$(generate_socks_pass)
-
-                read -p "  请输入 SOCKS5 用户名 [直接回车使用随机 ${def_user}]: " in_user
-                in_user=$(echo "$in_user" | tr -d '[:space:]"#?&')
-                [[ -z "$in_user" ]] && in_user="$def_user"
-
-                read -p "  请输入 SOCKS5 密码 [直接回车使用随机高强度密码]: " in_pass
-                in_pass=$(echo "$in_pass" | tr -d '[:space:]"#?&')
-                [[ -z "$in_pass" ]] && in_pass="$def_pass"
+                prompt_socks_credentials ""
 
                 SOCKS_ENABLED="1"
                 SOCKS_PORT="$new_s5_port"
-                SOCKS_USER="$in_user"
-                SOCKS_PASS="$in_pass"
 
-                echo -e "\n${YELLOW}--> 正在追加 SOCKS5 配置、放行防火墙并重启 Shoes...${RESET}"
+                echo -e "\n${YELLOW}--> 正在追加 SOCKS5 配置、放行 TCP 端口并重启 Shoes...${RESET}"
                 if apply_socks5_changes ""; then
                     echo -e "${GREEN}SOCKS5 节点已成功开启！(原有 SS / VLESS / AnyTLS 节点保持不变)${RESET}"
                     print_socks5_info
@@ -1614,21 +2444,8 @@ socks5_menu() {
                     continue
                 fi
 
-                local def_user def_pass in_user in_pass
-                def_user=$(generate_socks_user)
-                def_pass=$(generate_socks_pass)
-
                 echo ""
-                read -p "  请输入新的 SOCKS5 用户名 [当前: ${SOCKS_USER}，直接回车随机生成 ${def_user}]: " in_user
-                in_user=$(echo "$in_user" | tr -d '[:space:]"#?&')
-                [[ -z "$in_user" ]] && in_user="$def_user"
-
-                read -p "  请输入新的 SOCKS5 密码 [直接回车随机生成高强度密码]: " in_pass
-                in_pass=$(echo "$in_pass" | tr -d '[:space:]"#?&')
-                [[ -z "$in_pass" ]] && in_pass="$def_pass"
-
-                SOCKS_USER="$in_user"
-                SOCKS_PASS="$in_pass"
+                prompt_socks_credentials "$SOCKS_USER"
 
                 echo -e "\n${YELLOW}--> 正在更新 SOCKS5 账号密码并重启 Shoes...${RESET}"
                 if apply_socks5_changes "$SOCKS_PORT"; then
@@ -1657,17 +2474,15 @@ socks5_menu() {
     done
 }
 
-# ================== 修改伪装域名 (SNI) 功能 (适配 v0.3.8 证书根库与名称校验) ==================
+# ================== 修改伪装域名 (SNI) 功能 ==================
 change_sni_menu() {
     if [[ ! -f "${SHOES_ENV_FILE}" ]] || [[ ! -f "${SHOES_CONF_FILE}" ]]; then
         echo -e "\n${RED}错误：未检测到已安装的配置文件，请先执行安装！${RESET}"
         return
     fi
 
-    source "${SHOES_ENV_FILE}"
-    [[ -z "$ANYTLS_SNI" ]] && ANYTLS_SNI="cdn.cloudflare.net"
-
     while true; do
+        load_env_file
         clear
         echo -e "${LINE_HEAVY}"
         echo -e "  ${CYAN}修改 Reality / AnyTLS 伪装域名${RESET}"
@@ -1692,6 +2507,7 @@ change_sni_menu() {
 
         local new_sni=""
         local need_re_cert=0
+        local custom_sni="" custom_anytls="" parsed_anytls=""
 
         case "$sni_choice" in
             1) new_sni="www.apple.com" ;;
@@ -1701,7 +2517,7 @@ change_sni_menu() {
             5) new_sni="aws.amazon.com" ;;
             6) new_sni="www.lovelive-anime.jp" ;;
             7)
-                read -p "  请输入自定义 Reality SNI 域名 (如 www.sony.jp): " custom_sni
+                read -r -p "  请输入自定义 Reality SNI 域名 (如 www.sony.jp): " custom_sni
                 if ! new_sni=$(normalize_and_validate_sni "$custom_sni"); then
                     echo -e "  ${RED}错误：域名格式无效或含非法数字/十六进制顶级标签 (v0.3.8 限制)！${RESET}"
                     sleep 1.8
@@ -1709,8 +2525,7 @@ change_sni_menu() {
                 fi
                 ;;
             8)
-                read -p "  请输入新的 AnyTLS 自签证书域名 [当前: ${ANYTLS_SNI}]: " custom_anytls
-                local parsed_anytls
+                read -r -p "  请输入新的 AnyTLS 自签证书域名 [当前: ${ANYTLS_SNI}]: " custom_anytls
                 if ! parsed_anytls=$(normalize_and_validate_sni "$custom_anytls"); then
                     echo -e "  ${RED}错误：域名格式无效或含非法数字/十六进制顶级标签！${RESET}"
                     sleep 1.8
@@ -1736,50 +2551,40 @@ change_sni_menu() {
 
         if [[ -n "$new_sni" ]]; then
             echo -e "\n${YELLOW}--> 正在测试本机到 ${new_sni}:443 的 TLS 1.3 握手与根证书链兼容性...${RESET}"
-            local tls_out
-            tls_out=$(timeout 5 openssl s_client -tls1_3 -connect "${new_sni}:443" -servername "${new_sni}" </dev/null 2>/dev/null)
+            local tls_out force_ca force_sni
+            tls_out=$(timeout 5 openssl s_client -tls1_3 -connect "${new_sni}:443" -servername "${new_sni}" </dev/null 2>&1)
             if echo "$tls_out" | grep -q "Verify return code: 0"; then
                 if echo "$tls_out" | grep -qiE "DigiCert Trusted Root G4|QuoVadis Root CA|Buypass Class|Certigna Root CA"; then
                     echo -e "${YELLOW}注意：该站点证书链包含 Shoes v0.3.8 已移除的根证书 (如 DigiCert G4 / QuoVadis / Buypass)。${RESET}"
-                    read -p "  是否仍然继续使用该域名？[y/N]: " force_ca
+                    read -r -p "  是否仍然继续使用该域名？[y/N]: " force_ca
                     [[ ! "$force_ca" =~ ^[yY]$ ]] && continue
                 else
                     echo -e "${GREEN}--> 域名 ${new_sni}:443 TLS 1.3 握手与证书链校验完美通过！${RESET}"
                 fi
             else
                 echo -e "${YELLOW}警告：本机连接 ${new_sni}:443 超时、不支持 TLS 1.3 或证书校验异常。${RESET}"
-                read -p "  是否仍然强制使用该域名？[y/N]: " force_sni
+                read -r -p "  是否仍然强制使用该域名？[y/N]: " force_sni
                 [[ ! "$force_sni" =~ ^[yY]$ ]] && continue
             fi
             SNI="$new_sni"
             if [[ "$ANYTLS_SNI" == "$SNI" ]]; then
-                ANYTLS_SNI="cdn.cloudflare.net"
+                if [[ "$SNI" == "cdn.cloudflare.net" ]]; then
+                    ANYTLS_SNI="ajax.cloudflare.com"
+                else
+                    ANYTLS_SNI="cdn.cloudflare.net"
+                fi
                 need_re_cert=1
             fi
         fi
 
-        if [[ "$need_re_cert" -eq 1 ]]; then
-            echo -e "${YELLOW}--> 正在为 AnyTLS (${ANYTLS_SNI}) 重新生成自签 TLS 证书...${RESET}"
-            openssl ecparam -genkey -name prime256v1 -out "${SHOES_CONF_DIR}/key.pem"
-            openssl req -new -x509 -days 365 -key "${SHOES_CONF_DIR}/key.pem" -out "${SHOES_CONF_DIR}/cert.pem" -subj "/CN=${ANYTLS_SNI}" -addext "subjectAltName=DNS:${ANYTLS_SNI}" >/dev/null 2>&1
-            chmod 600 "${SHOES_CONF_DIR}/key.pem" 2>/dev/null || true
-        fi
-
-        echo -e "${YELLOW}--> 正在更新配置文件并重启 Shoes 服务...${RESET}"
-        write_shoes_configs
-        systemctl restart shoes
-        sleep 2
-
-        if check_running; then
-            generate_links
+        echo -e "${YELLOW}--> 正在更新配置文件并平滑重启 Shoes 服务...${RESET}"
+        if apply_config_and_restart "$SS_PORT" "$VLESS_PORT" "$ANYTLS_PORT" "${SOCKS_PORT:-}" "$need_re_cert"; then
             echo -e "${GREEN}伪装域名修改成功并已生效！${RESET}"
             echo -e "  - ${CYAN}当前 Reality SNI:${RESET} ${SNI}"
             echo -e "  - ${CYAN}当前 AnyTLS SNI:${RESET}  ${ANYTLS_SNI}"
             echo -e "${LINE_LIGHT}"
             cat "${SHOES_LINK_FILE}"
             echo -e "${LINE_LIGHT}"
-        else
-            echo -e "${RED}服务重启失败，请检查配置或系统日志！${RESET}"
         fi
         echo "" && read -n 1 -s -r -p "按任意键继续..."
     done
@@ -1792,8 +2597,7 @@ change_ss_cipher_menu() {
         return
     fi
 
-    source "${SHOES_ENV_FILE}"
-    [[ -z "$ANYTLS_SNI" ]] && ANYTLS_SNI="cdn.cloudflare.net"
+    load_env_file
 
     clear
     echo -e "${LINE_HEAVY}"
@@ -1826,19 +2630,13 @@ change_ss_cipher_menu() {
 
     SS_METHOD="$target_method"
     SS_PASSWORD=$(generate_ss2022_key "$SS_METHOD")
-    echo -e "\n${YELLOW}--> 已切换算法为 ${SS_METHOD} 并同步生成对应长度密钥，正在重启服务...${RESET}"
-    write_shoes_configs
-    systemctl restart shoes
-    sleep 2
+    echo -e "\n${YELLOW}--> 已切换算法为 ${SS_METHOD} 并同步生成对应长度密钥，正在验证并重启服务...${RESET}"
 
-    if check_running; then
-        generate_links
+    if apply_config_and_restart "$SS_PORT" "$VLESS_PORT" "$ANYTLS_PORT" "${SOCKS_PORT:-}"; then
         echo -e "${GREEN}SS-2022 加密算法更新成功！最新节点链接：${RESET}"
         echo -e "${LINE_LIGHT}"
         cat "${SHOES_LINK_FILE}"
         echo -e "${LINE_LIGHT}"
-    else
-        echo -e "${RED}服务重启失败，请检查日志！${RESET}"
     fi
 }
 
@@ -1849,8 +2647,7 @@ change_hostname_menu() {
         return
     fi
 
-    source "${SHOES_ENV_FILE}"
-    [[ -z "$ANYTLS_SNI" ]] && ANYTLS_SNI="cdn.cloudflare.net"
+    load_env_file
 
     clear
     echo -e "${LINE_HEAVY}"
@@ -1864,7 +2661,7 @@ change_hostname_menu() {
     echo -ne "  ${WHITE}请输入新的节点名称前缀 (如 HK-BGP 或 IKuuu-广电1 🇭🇰): ${RESET}"
     read -r new_name
 
-    new_name=$(echo "$new_name" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr -d '#?&"')
+    new_name=$(printf "%s" "$new_name" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr -d '\r\n#?&"')
 
     if [[ -z "$new_name" ]]; then
         echo -e "\n${YELLOW}未输入内容，已取消修改。${RESET}"
@@ -1878,7 +2675,7 @@ change_hostname_menu() {
         echo -e "\n${GREEN}--> 节点名称前缀已更新为: ${HOST_NAME}${RESET}"
     fi
 
-    write_shoes_configs
+    save_env_file
     generate_links
 
     echo -e "${GREEN}节点订阅链接已无缝刷新（自动完成标准 URI 编码，无需重启服务）：${RESET}"
@@ -1895,8 +2692,7 @@ change_connect_host_menu() {
     fi
 
     while true; do
-        source "${SHOES_ENV_FILE}"
-        [[ -z "$ANYTLS_SNI" ]] && ANYTLS_SNI="cdn.cloudflare.net"
+        load_env_file
         local live_v4 live_v6 rec_v4 rec_v6 v4_cell v6_cell v4_stat v6_stat
         live_v4=$(get_public_ipv4)
         live_v6=$(get_public_ipv6)
@@ -1971,13 +2767,13 @@ change_connect_host_menu() {
                 echo ""
                 echo -ne "  ${WHITE}请输入 DDNS 域名或指定连接 IP (直接回车取消): ${RESET}"
                 read -r custom_host
-                custom_host=$(echo "$custom_host" | tr -d '[:space:]' | sed -E 's#^https?://##; s#/.*$##; s#:[0-9]+$##; s#\.*$##')
+                custom_host=$(printf "%s" "$custom_host" | tr -d '[:space:]' | sed -E 's#^https?://##; s#/.*$##; s#:[0-9]+$##; s#\.*$##')
                 if [[ -z "$custom_host" ]]; then
                     echo -e "  ${YELLOW}未输入内容，已取消修改。${RESET}"
                     sleep 1
                     continue
                 fi
-                if ! [[ "$custom_host" =~ ^[a-zA-Z0-9.-]+$ ]]; then
+                if ! is_valid_ipv4 "$custom_host" && ! normalize_and_validate_sni "$custom_host" >/dev/null; then
                     echo -e "  ${RED}错误：输入的域名或 IP 格式无效！${RESET}"
                     sleep 1.5
                     continue
@@ -2020,44 +2816,69 @@ update_certificate() {
         echo -e "${RED}错误：配置目录不存在或缺失环境文件，请先进行安装部署！${RESET}"
         return
     fi
-    
-    source "${SHOES_ENV_FILE}"
-    [[ -z "$ANYTLS_SNI" ]] && ANYTLS_SNI="cdn.cloudflare.net"
-    
-    [[ -f "${SHOES_CONF_DIR}/key.pem" ]] && cp -a "${SHOES_CONF_DIR}/key.pem" "${SHOES_CONF_DIR}/key.pem.bak"
-    [[ -f "${SHOES_CONF_DIR}/cert.pem" ]] && cp -a "${SHOES_CONF_DIR}/cert.pem" "${SHOES_CONF_DIR}/cert.pem.bak"
 
-    openssl ecparam -genkey -name prime256v1 -out "${SHOES_CONF_DIR}/key.pem"
-    openssl req -new -x509 -days 365 -key "${SHOES_CONF_DIR}/key.pem" -out "${SHOES_CONF_DIR}/cert.pem" -subj "/CN=${ANYTLS_SNI}" -addext "subjectAltName=DNS:${ANYTLS_SNI}" >/dev/null 2>&1
-    chmod 600 "${SHOES_CONF_DIR}/key.pem" 2>/dev/null || true
+    load_env_file
+
+    local key_bak="${SHOES_CONF_DIR}/key.pem.bak.$$"
+    local cert_bak="${SHOES_CONF_DIR}/cert.pem.bak.$$"
+    [[ -f "${SHOES_CONF_DIR}/key.pem" ]] && cp -a "${SHOES_CONF_DIR}/key.pem" "$key_bak"
+    [[ -f "${SHOES_CONF_DIR}/cert.pem" ]] && cp -a "${SHOES_CONF_DIR}/cert.pem" "$cert_bak"
+
+    if ! generate_self_signed_cert "${ANYTLS_SNI}"; then
+        echo -e "${RED}错误：TLS 证书生成失败，已保留原证书！${RESET}"
+        rm -f "$key_bak" "$cert_bak"
+        return 1
+    fi
 
     echo -e "${YELLOW}--> 正在重启服务以应用新证书...${RESET}"
     systemctl restart shoes
-    
+    sleep 2
+
     if check_running; then
+        rm -f "$key_bak" "$cert_bak"
         echo -e "${GREEN}服务已重启，新自签证书已生效。正在更新节点链接...${RESET}"
         generate_links
         echo -e "${GREEN}节点链接已同步更新！您可以返回主菜单查看。${RESET}"
     else
         echo -e "${RED}服务重启失败，正在自动回滚旧证书...${RESET}"
-        [[ -f "${SHOES_CONF_DIR}/key.pem.bak" ]] && mv -f "${SHOES_CONF_DIR}/key.pem.bak" "${SHOES_CONF_DIR}/key.pem"
-        [[ -f "${SHOES_CONF_DIR}/cert.pem.bak" ]] && mv -f "${SHOES_CONF_DIR}/cert.pem.bak" "${SHOES_CONF_DIR}/cert.pem"
-        systemctl restart shoes
+        [[ -f "$key_bak" ]] && mv -f "$key_bak" "${SHOES_CONF_DIR}/key.pem"
+        [[ -f "$cert_bak" ]] && mv -f "$cert_bak" "${SHOES_CONF_DIR}/cert.pem"
+        apply_conf_permissions
+        systemctl restart shoes >/dev/null 2>&1 || true
+        rm -f "$key_bak" "$cert_bak"
     fi
 }
 
 # ================== 服务管理子菜单 (无损更新与纯净卸载) ==================
 update_core() {
     echo -e "\n${YELLOW}--> 正在执行无损预检与更新 Shoes 核心...${RESET}"
-    if download_shoes_smart "force"; then
+    download_shoes_smart "force"
+    local rc=$?
+    if [[ "$rc" -eq 2 ]]; then
+        return 0
+    elif [[ "$rc" -eq 0 ]]; then
         if check_installed; then
             systemctl restart shoes
-            sleep 1
+            sleep 2
             if check_running; then
+                rm -f "${SHOES_BIN}.bak"
                 echo -e "${GREEN}核心平滑更新并重启成功！当前运行版本: $(get_local_version)${RESET}"
             else
-                echo -e "${RED}核心已替换，但服务启动异常，请通过日志排查！${RESET}"
+                echo -e "${RED}新核心启动异常，正在自动回滚至旧版本核心...${RESET}"
+                if [[ -f "${SHOES_BIN}.bak" ]]; then
+                    mv -f "${SHOES_BIN}.bak" "${SHOES_BIN}"
+                    chmod 755 "${SHOES_BIN}"
+                    systemctl restart shoes >/dev/null 2>&1 || true
+                    sleep 2
+                    if check_running; then
+                        echo -e "${YELLOW}已成功回滚并恢复旧版本核心运行: $(get_local_version)${RESET}"
+                    else
+                        echo -e "${RED}回滚后服务仍未能启动，请检查 journalctl -u shoes -n 30！${RESET}"
+                    fi
+                fi
             fi
+        else
+            rm -f "${SHOES_BIN}.bak"
         fi
     else
         echo -e "${YELLOW}更新未执行或未通过预检，原有运行中的节点服务未受任何中断。${RESET}"
@@ -2065,9 +2886,16 @@ update_core() {
 }
 
 uninstall_shoes() {
+    echo ""
+    read -r -p "  确认彻底卸载 Shoes 服务并删除全部配置与节点密钥？[y/N]: " confirm_uninst
+    if [[ ! "$confirm_uninst" =~ ^[yY]$ ]]; then
+        echo -e "${GREEN}已取消卸载操作。${RESET}"
+        return
+    fi
+
     echo -e "\n${YELLOW}--> 正在停止并卸载 Shoes 服务...${RESET}"
     if [[ -f "${SHOES_ENV_FILE}" ]]; then
-        source "${SHOES_ENV_FILE}"
+        load_env_file || true
         local fw_type
         fw_type=$(detect_firewall)
         if [[ "$fw_type" != "none" ]]; then
@@ -2079,15 +2907,21 @@ uninstall_shoes() {
             fw_reload_save "$fw_type"
         fi
     fi
-    systemctl stop shoes-ip-sync.timer shoes-ip-sync.service >/dev/null 2>&1
-    systemctl disable shoes-ip-sync.timer shoes-ip-sync.service >/dev/null 2>&1
+    systemctl stop shoes-ip-sync.timer shoes-ip-sync.service >/dev/null 2>&1 || true
+    systemctl disable shoes-ip-sync.timer shoes-ip-sync.service >/dev/null 2>&1 || true
     rm -f "${IP_SYNC_TIMER}" "${IP_SYNC_SERVICE}" "${IP_SYNC_BIN}"
-    systemctl stop shoes >/dev/null 2>&1
-    systemctl disable shoes >/dev/null 2>&1
+    systemctl stop shoes >/dev/null 2>&1 || true
+    systemctl disable shoes >/dev/null 2>&1 || true
     rm -f "${SYSTEMD_FILE}"
-    rm -rf "${SHOES_CONF_DIR}" "${TMP_DIR}"
-    rm -f "${SHOES_BIN}" "${SHOES_BIN}.new"
-    rm -f "${LIMITS_CONF}" "${SYSCTL_CONF}"
+    rm -rf "${SHOES_CONF_DIR}"
+    rm -f "${SHOES_BIN}" "${SHOES_BIN}.new" "${SHOES_BIN}.bak"
+    rm -f "${LIMITS_CONF}" "${SYSCTL_CONF}" "${LOCK_FILE}"
+    if id -u "${SHOES_USER}" >/dev/null 2>&1 && command -v userdel >/dev/null 2>&1; then
+        userdel "${SHOES_USER}" >/dev/null 2>&1 || true
+    fi
+    if getent group "${SHOES_USER}" >/dev/null 2>&1 && command -v groupdel >/dev/null 2>&1; then
+        groupdel "${SHOES_USER}" >/dev/null 2>&1 || true
+    fi
     systemctl daemon-reload
     echo -e "${GREEN}Shoes 及其相关配置与防火墙规则已完全卸载 (系统原有 BBR 配置已完整保留)。${RESET}"
 }
@@ -2099,13 +2933,16 @@ render_address_table() {
 
     if [[ -f "${SHOES_ENV_FILE}" ]]; then
         local env_conn env_v4 env_v6
-        env_conn=$(grep '^CONNECT_HOST=' "${SHOES_ENV_FILE}" | awk -F'"' '{print $2}')
-        env_v4=$(grep '^LAST_IPV4=' "${SHOES_ENV_FILE}" | awk -F'"' '{print $2}')
-        env_v6=$(grep '^LAST_IPV6=' "${SHOES_ENV_FILE}" | awk -F'"' '{print $2}')
+        env_conn=$(get_env_val "CONNECT_HOST")
+        env_v4=$(get_env_val "LAST_IPV4")
+        env_v6=$(get_env_val "LAST_IPV6")
         [[ -z "$env_v4" ]] && env_v4=$(extract_link_ipv4)
         [[ -z "$env_v6" ]] && env_v6=$(extract_link_ipv6)
         [[ -z "$env_v4" && -n "$CACHED_LIVE_V4" ]] && env_v4="$CACHED_LIVE_V4"
         [[ -z "$env_v6" && -n "$CACHED_LIVE_V6" ]] && env_v6="$CACHED_LIVE_V6"
+
+        local timer_active=0
+        systemctl is-active --quiet shoes-ip-sync.timer 2>/dev/null && timer_active=1
 
         if [[ -n "$env_conn" ]]; then
             v4_addr="${CYAN}$(shorten_middle "$env_conn" 22)${RESET}"
@@ -2116,8 +2953,10 @@ render_address_table() {
                 local old_s4
                 old_s4=$(compact_old_ipv4 "$SYNC_V4_OLD" "$env_v4")
                 v4_stat="${GREEN}✔ 已更新${RESET} ${GRAY}(${old_s4})${RESET}"
-            else
+            elif [[ "$timer_active" -eq 1 ]]; then
                 v4_stat="${GREEN}● 动态追踪 (每5分巡检)${RESET}"
+            else
+                v4_stat="${YELLOW}○ 静态缓存 (定时器未启用)${RESET}"
             fi
         else
             v4_addr="${YELLOW}未获取${RESET}"
@@ -2174,13 +3013,14 @@ render_address_table() {
 service_menu() {
     while true; do
         clear
-        local cur_sni="未配置"
-        local cur_host="未配置"
-        local cur_cipher="未配置"
+        local cur_sni="未配置" cur_host="未配置" cur_cipher="未配置"
         if [[ -f "${SHOES_ENV_FILE}" ]]; then
-            cur_sni=$(grep '^SNI=' "${SHOES_ENV_FILE}" | awk -F'"' '{print $2}')
-            cur_host=$(grep '^HOST_NAME=' "${SHOES_ENV_FILE}" | awk -F'"' '{print $2}')
-            cur_cipher=$(grep '^SS_METHOD=' "${SHOES_ENV_FILE}" | awk -F'"' '{print $2}')
+            cur_sni=$(get_env_val "SNI")
+            cur_host=$(get_env_val "HOST_NAME")
+            cur_cipher=$(get_env_val "SS_METHOD")
+            [[ -z "$cur_sni" ]] && cur_sni="未配置"
+            [[ -z "$cur_host" ]] && cur_host="未配置"
+            [[ -z "$cur_cipher" ]] && cur_cipher="未配置"
         fi
         local ver_str ver_disp run_disp
         ver_str=$(get_local_version)
@@ -2214,9 +3054,36 @@ service_menu() {
         case "$sub_choice" in
             1) update_core; echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
             2) uninstall_shoes; echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
-            3) systemctl start shoes; echo -e "\n${GREEN}服务已启动${RESET}"; echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
-            4) systemctl stop shoes; echo -e "\n${RED}服务已停止${RESET}"; echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
-            5) systemctl restart shoes; echo -e "\n${GREEN}服务已重启${RESET}"; echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
+            3)
+                systemctl start shoes >/dev/null 2>&1
+                sleep 1
+                if check_running; then
+                    echo -e "\n${GREEN}服务已启动并正常运行${RESET}"
+                else
+                    echo -e "\n${RED}服务启动失败，请通过日志排查 (journalctl -u shoes -n 30)${RESET}"
+                fi
+                echo "" && read -n 1 -s -r -p "按任意键返回..."
+                ;;
+            4)
+                systemctl stop shoes >/dev/null 2>&1
+                sleep 1
+                if ! check_running; then
+                    echo -e "\n${YELLOW}服务已停止${RESET}"
+                else
+                    echo -e "\n${RED}服务停止失败，请检查系统状态！${RESET}"
+                fi
+                echo "" && read -n 1 -s -r -p "按任意键返回..."
+                ;;
+            5)
+                systemctl restart shoes >/dev/null 2>&1
+                sleep 1
+                if check_running; then
+                    echo -e "\n${GREEN}服务已重启并正常运行${RESET}"
+                else
+                    echo -e "\n${RED}服务重启失败，请通过日志排查 (journalctl -u shoes -n 30)${RESET}"
+                fi
+                echo "" && read -n 1 -s -r -p "按任意键返回..."
+                ;;
             6) update_certificate; echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
             7) change_ports_menu ;;
             8) change_sni_menu ;;
@@ -2232,7 +3099,7 @@ service_menu() {
 # ================== 主菜单 ==================
 show_main_menu() {
     clear
-    local fw_status ver_str inst_disp run_disp ver_disp fw_disp socks_stat
+    local fw_status ver_str inst_disp run_disp ver_disp fw_disp socks_stat s5_en s5_p
     fw_status=$(detect_firewall)
     ver_str=$(get_local_version)
     inst_disp=$( check_installed && echo "${GREEN}● 已安装${RESET}" || echo "${YELLOW}○ 未安装${RESET}" )
@@ -2240,16 +3107,16 @@ show_main_menu() {
     ver_disp=$( [[ "$ver_str" == "未安装" ]] && echo "${YELLOW}${ver_str}${RESET}" || echo "${CYAN}${ver_str}${RESET}" )
     fw_disp=$( [[ "$fw_status" == "none" ]] && echo "${GREEN}● 未启用 (全放行)${RESET}" || echo "${YELLOW}● ${fw_status} (运行中)${RESET}" )
 
-    if [[ -f "${SHOES_ENV_FILE}" ]] && grep -q '^SOCKS_ENABLED="1"' "${SHOES_ENV_FILE}" 2>/dev/null; then
-        local sp
-        sp=$(grep '^SOCKS_PORT=' "${SHOES_ENV_FILE}" | awk -F'"' '{print $2}')
-        socks_stat="${GREEN}已开启:${sp}${RESET}"
+    s5_en=$(get_env_val "SOCKS_ENABLED")
+    if [[ "$s5_en" == "1" ]]; then
+        s5_p=$(get_env_val "SOCKS_PORT")
+        socks_stat="${GREEN}已开启:${s5_p}${RESET}"
     else
         socks_stat="${GRAY}未开启${RESET}"
     fi
 
     echo -e "${LINE_HEAVY}"
-    echo -e "  ${CYAN}E-Shoes 代理节点一键管理脚本${RESET} ${GRAY}v4.6.2${RESET}"
+    echo -e "  ${CYAN}E-Shoes 代理节点一键管理脚本${RESET} ${GRAY}v4.6.4${RESET}"
     echo -e "${LINE_HEAVY}"
     print_kv_2col "${GRAY}服务状态 :${RESET} ${inst_disp}" "${GRAY}运行状态 :${RESET} ${run_disp}"
     print_kv_2col "${GRAY}核心版本 :${RESET} ${ver_disp}" "${GRAY}防护状态 :${RESET} ${fw_disp}"
@@ -2268,6 +3135,7 @@ show_main_menu() {
 }
 
 require_root
+require_systemd
 ensure_base_deps
 
 # 支持 systemd 定时器后台静默调用: shoes-ip-sync --sync-ip
@@ -2282,18 +3150,18 @@ sync_dynamic_ip "startup"
 while true; do
     show_main_menu
     case "$choice" in
-        1) 
+        1)
             install_shoes "new"
-            echo "" && read -n 1 -s -r -p "按任意键继续..." 
+            echo "" && read -n 1 -s -r -p "按任意键继续..."
             ;;
-        2) 
+        2)
             install_shoes "keep"
-            echo "" && read -n 1 -s -r -p "按任意键继续..." 
+            echo "" && read -n 1 -s -r -p "按任意键继续..."
             ;;
-        3) 
-            service_menu 
+        3)
+            service_menu
             ;;
-        4) 
+        4)
             if sync_dynamic_ip "verbose" && [[ -f "${SHOES_LINK_FILE}" ]]; then
                 echo -e "\n${LINE_HEAVY}"
                 echo -e "  ${CYAN}当前节点配置链接${RESET} ${GRAY}(文件: ${SHOES_LINK_FILE})${RESET}"
@@ -2301,20 +3169,22 @@ while true; do
                 cat "${SHOES_LINK_FILE}"
                 echo -e "${LINE_LIGHT}"
             fi
-            echo "" && read -n 1 -s -r -p "按任意键继续..." 
+            echo "" && read -n 1 -s -r -p "按任意键继续..."
             ;;
-        5) 
+        5)
             echo -e "\n${YELLOW}--> 按 Ctrl+C 退出日志查看${RESET}"
-            journalctl -u shoes -f 
+            journalctl -u shoes -f
             ;;
         6)
             socks5_menu
             ;;
-        0) 
+        0)
             echo -e "已退出脚本。"
-            exit 0 
+            exit 0
             ;;
-        *) 
-            echo -e "${RED}无效选项，请重新输入！${RESET}"; sleep 1 ;;
+        *)
+            echo -e "${RED}无效选项，请重新输入！${RESET}"
+            sleep 1
+            ;;
     esac
 done
