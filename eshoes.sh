@@ -2,11 +2,11 @@
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # ======================================================================
-# E-Shoes 代理节点一键管理脚本 (v4.6.9 — 极致丝滑性能与双端自适应版)
+# E-Shoes 代理节点一键管理脚本 (v4.6.10 — 全局居中排版与菜单归组优化版)
 # 优化：原生 ESC 颜色 + 单次 LC_ALL=C 零 locale 抖动宽度引擎，毫秒级响应
 # 优化：/run/shoes-core-ver.cache 30分钟持久化 + 已部署节点启动 ~30ms 瞬开
-# 优化：PC 宽屏(67列) / 手机窄屏(<68列) 双端自适应卡片排版，零错位不折行
-# 新增：服务菜单展示 AnyTLS 证书剩余有效期，并新增 [12] 一键查看证书详情
+# 优化：PC/手机双端自适应卡片 + 全局标题居中对齐 (ui_title_center)
+# 新增：服务菜单 [6] 展示 AnyTLS 证书有效期，[7] 一键查看证书详情归组
 # ======================================================================
 
 # ================== 颜色代码与风格统一 ==================
@@ -39,7 +39,7 @@ LIMITS_CONF="/etc/security/limits.d/98-shoes-limits.conf"
 SYSCTL_CONF="/etc/sysctl.d/98-shoes-tuning.conf"
 LOCK_FILE="/run/shoes-manage.lock"
 CORE_VER_CACHE="/run/shoes-core-ver.cache"
-IP_SYNC_VER="4.6.9"
+IP_SYNC_VER="4.6.10"
 SHOES_USER="shoes"
 GH_DL_PREFIX="https://github.com"
 
@@ -140,6 +140,17 @@ ui_flush() {
         printf '%s' "$UI_BUF"
     fi
     UI_BUF=""
+}
+
+ui_title_center() {
+    local title="$1"
+    local pad=0 spaces=""
+    str_display_width_to_reply "$title"
+    if (( UI_W > REPLY )); then
+        pad=$(( (UI_W - REPLY) / 2 ))
+        printf -v spaces '%*s' "$pad" ''
+    fi
+    ui_line "${spaces}${title}"
 }
 
 register_tmp_path() {
@@ -578,7 +589,7 @@ fetch_latest_version_quiet() {
         return 0
     fi
 
-    loc_ver=$(curl -fsSL -H "Accept: application/vnd.github+json" -A "eshoes-updater/4.6.9" \
+    loc_ver=$(curl -fsSL -H "Accept: application/vnd.github+json" -A "eshoes-updater/4.6.10" \
         --connect-timeout 2 --max-time 3 \
         "https://api.github.com/repos/cfal/shoes/releases/latest" 2>/dev/null \
         | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v?[^"]+"' | head -n 1 \
@@ -2017,7 +2028,7 @@ setup_ip_sync_timer() {
 
     cat > "${IP_SYNC_BIN}.tmp.$$" <<'SYNC_EOF'
 #!/bin/bash
-# SHOES_IP_SYNC_VER=4.6.9
+# SHOES_IP_SYNC_VER=4.6.10
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 SHOES_CONF_DIR="/etc/shoes"
@@ -2416,7 +2427,7 @@ get_latest_version() {
 
     for mode in "v4" "auto"; do
         [[ "$mode" == "v4" ]] && curl_opts=("-4") || curl_opts=()
-        loc_ver=$(curl "${curl_opts[@]}" -fsSL -H "Accept: application/vnd.github+json" -A "eshoes-updater/4.6.9" \
+        loc_ver=$(curl "${curl_opts[@]}" -fsSL -H "Accept: application/vnd.github+json" -A "eshoes-updater/4.6.10" \
             --connect-timeout 6 --max-time 10 "https://api.github.com/repos/cfal/shoes/releases/latest" 2>/dev/null \
             | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v?[^"]+"' | head -n 1 \
             | sed -E 's/.*"v?([^"]+)"/\1/' | tr -d '\r\n[:space:]')
@@ -2652,8 +2663,9 @@ install_shoes() {
     fi
 
     clear
+    ui_prepare_layout
     echo -e "${LINE_HEAVY}"
-    echo -e "  ${CYAN}开始部署 E-Shoes 代理节点${RESET}"
+    ui_title_center "${CYAN}开始部署 E-Shoes 代理节点${RESET}"
     echo -e "${LINE_HEAVY}"
 
     sync_system_time
@@ -3008,9 +3020,9 @@ change_ports_menu() {
         ui_reset
         ui_line "${LINE_HEAVY}"
         if (( UI_NARROW == 1 )); then
-            ui_line "  ${CYAN}修改协议端口${RESET} ${GRAY}(${PORT_MIN}-${PORT_MAX})${RESET}"
+            ui_title_center "${CYAN}修改协议端口${RESET} ${GRAY}(${PORT_MIN}-${PORT_MAX})${RESET}"
         else
-            ui_line "  ${CYAN}修改协议端口${RESET}  ${GRAY}(安全范围 ${PORT_MIN}-${PORT_MAX})${RESET}"
+            ui_title_center "${CYAN}修改协议端口${RESET}  ${GRAY}(安全范围 ${PORT_MIN}-${PORT_MAX})${RESET}"
         fi
         ui_line "${LINE_HEAVY}"
         ui_line "  ${GRAY}防护状态 :${RESET} ${fw_line}"
@@ -3180,9 +3192,9 @@ socks5_menu() {
         ui_reset
         ui_line "${LINE_HEAVY}"
         if (( UI_NARROW == 1 )); then
-            ui_line "  ${CYAN}SOCKS5 独立出口管理${RESET}"
+            ui_title_center "${CYAN}SOCKS5 独立出口管理${RESET}"
         else
-            ui_line "  ${CYAN}SOCKS5 独立出口管理${RESET}  ${GRAY}(仅单独开关，不改动原有默认节点)${RESET}"
+            ui_title_center "${CYAN}SOCKS5 独立出口管理${RESET}  ${GRAY}(仅单独开关，不改动原有默认节点)${RESET}"
         fi
         ui_line "${LINE_HEAVY}"
         print_kv_2col "${GRAY}当前状态 :${RESET} ${s5_stat_disp}" "${GRAY}监听端口 :${RESET} ${s5_port_disp}"
@@ -3319,7 +3331,7 @@ change_sni_menu() {
         load_env_file
         ui_reset
         ui_line "${LINE_HEAVY}"
-        ui_line "  ${CYAN}修改 Reality / AnyTLS 伪装域名${RESET}"
+        ui_title_center "${CYAN}修改 Reality / AnyTLS 伪装域名${RESET}"
         ui_line "${LINE_HEAVY}"
         ui_line "  ${GRAY}伪装域名 :${RESET} ${GREEN}${SNI}${RESET} ${GRAY}(VLESS)${RESET}"
         ui_line "  ${GRAY}证书域名 :${RESET} ${CYAN}${ANYTLS_SNI}${RESET} ${GRAY}(AnyTLS)${RESET}"
@@ -3449,7 +3461,7 @@ change_ss_cipher_menu() {
 
     ui_reset
     ui_line "${LINE_HEAVY}"
-    ui_line "  ${CYAN}切换 Shadowsocks-2022 加密套件${RESET}"
+    ui_title_center "${CYAN}切换 Shadowsocks-2022 加密套件${RESET}"
     ui_line "${LINE_HEAVY}"
     ui_line "  ${GRAY}当前算法 :${RESET} ${GREEN}${SS_METHOD}${RESET}"
     ui_line "${LINE_LIGHT}"
@@ -3506,7 +3518,7 @@ change_hostname_menu() {
 
     ui_reset
     ui_line "${LINE_HEAVY}"
-    ui_line "  ${CYAN}修改节点名称前缀 (HOST_NAME)${RESET}"
+    ui_title_center "${CYAN}修改节点名称前缀 (HOST_NAME)${RESET}"
     ui_line "${LINE_HEAVY}"
     ui_line "  ${GRAY}当前前缀 :${RESET} ${GREEN}${HOST_NAME}${RESET}"
     if (( UI_NARROW == 0 )); then
@@ -3605,7 +3617,7 @@ change_connect_host_menu() {
 
         ui_reset
         ui_line "${LINE_HEAVY}"
-        ui_line "  ${CYAN}动态 IP 同步与节点连接地址设置${RESET}"
+        ui_title_center "${CYAN}动态 IP 同步与节点连接地址设置${RESET}"
         ui_line "${LINE_HEAVY}"
         if (( UI_NARROW == 1 )); then
             ui_line "  ${CYAN}IPv4 :${RESET} ${v4_cell}"
@@ -3746,7 +3758,7 @@ show_certificate_info() {
     fi
 
     echo -e "${LINE_HEAVY}"
-    echo -e "  ${CYAN}AnyTLS 自签 TLS 证书详情${RESET}"
+    ui_title_center "${CYAN}AnyTLS 自签 TLS 证书详情${RESET}"
     echo -e "${LINE_HEAVY}"
     echo -e "  ${GRAY}证书路径 :${RESET} ${WHITE}${cert_file}${RESET}"
     echo -e "  ${GRAY}证书主题 :${RESET} ${WHITE}${subj:-未知}${RESET}"
@@ -4037,7 +4049,7 @@ service_menu() {
 
         ui_reset
         ui_line "${LINE_HEAVY}"
-        ui_line "  ${CYAN}E-Shoes 节点与服务管理${RESET}"
+        ui_title_center "${CYAN}E-Shoes 节点与服务管理${RESET}"
         ui_line "${LINE_HEAVY}"
         print_kv_2col "${GRAY}核心版本 :${RESET} ${ver_disp}" "${GRAY}运行状态 :${RESET} ${run_disp}"
         print_kv_2col "${GRAY}伪装域名 :${RESET} ${WHITE}${sni_short}${RESET}" "${GRAY}节点前缀 :${RESET} ${WHITE}${host_short}${RESET}"
@@ -4052,13 +4064,13 @@ service_menu() {
             ui_line "  ${CYAN}4.${RESET} ${WHITE}停止节点服务${RESET}"
             ui_line "  ${CYAN}5.${RESET} ${WHITE}重启节点服务${RESET}"
             ui_line "  ${CYAN}6.${RESET} ${WHITE}重签自签证书${RESET} ${CACHED_CERT_MOBILE}"
+            ui_line "  ${CYAN}7.${RESET} ${WHITE}查看证书详情${RESET}"
             ui_line "${LINE_LIGHT}"
-            ui_line "  ${CYAN}7.${RESET} ${WHITE}修改协议端口${RESET}"
-            ui_line "  ${CYAN}8.${RESET} ${WHITE}修改伪装域名${RESET}"
-            ui_line "  ${CYAN}9.${RESET} ${WHITE}修改节点前缀${RESET}"
-            ui_line " ${CYAN}10.${RESET} ${WHITE}设置节点地址${RESET}"
-            ui_line " ${CYAN}11.${RESET} ${WHITE}切换SS加密法${RESET} ${GRAY}(${cur_cipher#2022-blake3-})${RESET}"
-            ui_line " ${CYAN}12.${RESET} ${WHITE}查看证书详情${RESET}"
+            ui_line "  ${CYAN}8.${RESET} ${WHITE}修改协议端口${RESET}"
+            ui_line "  ${CYAN}9.${RESET} ${WHITE}修改伪装域名${RESET}"
+            ui_line " ${CYAN}10.${RESET} ${WHITE}修改节点前缀${RESET}"
+            ui_line " ${CYAN}11.${RESET} ${WHITE}设置节点地址${RESET}"
+            ui_line " ${CYAN}12.${RESET} ${WHITE}切换SS加密法${RESET} ${GRAY}(${cur_cipher#2022-blake3-})${RESET}"
         else
             ui_line "  ${CYAN}1.${RESET} ${WHITE}更新核心版本${RESET}  ${opt1_desc}"
             ui_line "  ${CYAN}2.${RESET} ${WHITE}卸载节点服务${RESET}  ${GRAY}— 彻底清理程序、配置及放行规则 (保留BBR)${RESET}"
@@ -4066,13 +4078,13 @@ service_menu() {
             ui_line "  ${CYAN}4.${RESET} ${WHITE}停止节点服务${RESET}  ${GRAY}— 停止 Shoes 系统守护进程${RESET}"
             ui_line "  ${CYAN}5.${RESET} ${WHITE}重启节点服务${RESET}  ${GRAY}— 重新加载配置并重启进程${RESET}"
             ui_line "  ${CYAN}6.${RESET} ${WHITE}重签自签证书${RESET}  ${GRAY}— 重签 AnyTLS 证书${RESET} ${CACHED_CERT_PC}"
+            ui_line "  ${CYAN}7.${RESET} ${WHITE}查看证书详情${RESET}  ${GRAY}— 一键显示 AnyTLS 证书有效期、指纹与 PEM 内容${RESET}"
             ui_line "${LINE_LIGHT}"
-            ui_line "  ${CYAN}7.${RESET} ${WHITE}修改协议端口${RESET}  ${GRAY}— 单独或随机换端口，自动同步防火墙${RESET}"
-            ui_line "  ${CYAN}8.${RESET} ${WHITE}修改伪装域名${RESET}  ${GRAY}— 切换预设/自定义 Reality 与 AnyTLS${RESET}"
-            ui_line "  ${CYAN}9.${RESET} ${WHITE}修改节点前缀${RESET}  ${GRAY}— 自定义节点别名 (自动URI编码，免重启)${RESET}"
-            ui_line " ${CYAN}10.${RESET} ${WHITE}设置节点地址${RESET}  ${GRAY}— 强制刷新动态 IP 或绑定 DDNS 域名${RESET}"
-            ui_line " ${CYAN}11.${RESET} ${WHITE}切换SS加密法${RESET}  ${GRAY}— 切换 128-GCM / 256-GCM (${cur_cipher#2022-blake3-})${RESET}"
-            ui_line " ${CYAN}12.${RESET} ${WHITE}查看证书详情${RESET}  ${GRAY}— 一键显示 AnyTLS 证书有效期、指纹与 PEM 内容${RESET}"
+            ui_line "  ${CYAN}8.${RESET} ${WHITE}修改协议端口${RESET}  ${GRAY}— 单独或随机换端口，自动同步防火墙${RESET}"
+            ui_line "  ${CYAN}9.${RESET} ${WHITE}修改伪装域名${RESET}  ${GRAY}— 切换预设/自定义 Reality 与 AnyTLS${RESET}"
+            ui_line " ${CYAN}10.${RESET} ${WHITE}修改节点前缀${RESET}  ${GRAY}— 自定义节点别名 (自动URI编码，免重启)${RESET}"
+            ui_line " ${CYAN}11.${RESET} ${WHITE}设置节点地址${RESET}  ${GRAY}— 强制刷新动态 IP 或绑定 DDNS 域名${RESET}"
+            ui_line " ${CYAN}12.${RESET} ${WHITE}切换SS加密法${RESET}  ${GRAY}— 切换 128-GCM / 256-GCM (${cur_cipher#2022-blake3-})${RESET}"
         fi
         ui_line "${LINE_LIGHT}"
         ui_line "  ${CYAN}0.${RESET} ${WHITE}返回上级菜单${RESET}"
@@ -4113,12 +4125,12 @@ service_menu() {
                 echo "" && read -n 1 -s -r -p "按任意键返回..."
                 ;;
             6) update_certificate; echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
-            7) change_ports_menu ;;
-            8) change_sni_menu ;;
-            9) change_hostname_menu; echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
-            10) change_connect_host_menu ;;
-            11) change_ss_cipher_menu; echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
-            12) show_certificate_info; echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
+            7) show_certificate_info; echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
+            8) change_ports_menu ;;
+            9) change_sni_menu ;;
+            10) change_hostname_menu; echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
+            11) change_connect_host_menu ;;
+            12) change_ss_cipher_menu; echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
             0) return ;;
             *) echo -e "${RED}无效选项，请重新输入！${RESET}"; sleep 1 ;;
         esac
@@ -4164,9 +4176,9 @@ show_main_menu() {
     ui_reset
     ui_line "${LINE_HEAVY}"
     if (( UI_NARROW == 1 )); then
-        ui_line "  ${CYAN}E-Shoes 管理脚本${RESET} ${GRAY}v4.6.9${RESET}"
+        ui_title_center "${CYAN}E-Shoes 管理脚本${RESET} ${GRAY}v4.6.10${RESET}"
     else
-        ui_line "  ${CYAN}E-Shoes 代理节点一键管理脚本${RESET} ${GRAY}v4.6.9${RESET}"
+        ui_title_center "${CYAN}E-Shoes 代理节点一键管理脚本${RESET} ${GRAY}v4.6.10${RESET}"
     fi
     ui_line "${LINE_HEAVY}"
     print_kv_2col "${GRAY}服务状态 :${RESET} ${inst_disp}" "${GRAY}运行状态 :${RESET} ${run_disp}"
@@ -4225,8 +4237,9 @@ while true; do
             ;;
         4)
             if sync_dynamic_ip "verbose" && [[ -f "${SHOES_LINK_FILE}" ]]; then
+                ui_prepare_layout
                 echo -e "\n${LINE_HEAVY}"
-                echo -e "  ${CYAN}当前节点配置链接${RESET} ${GRAY}(文件: ${SHOES_LINK_FILE})${RESET}"
+                ui_title_center "${CYAN}当前节点配置链接${RESET} ${GRAY}(文件: ${SHOES_LINK_FILE})${RESET}"
                 echo -e "${LINE_HEAVY}"
                 cat "${SHOES_LINK_FILE}"
                 echo -e "${LINE_LIGHT}"
