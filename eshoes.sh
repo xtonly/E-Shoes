@@ -2,10 +2,11 @@
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # ======================================================================
-# E-Shoes 代理节点一键管理脚本 (v4.6.6 — 生产环境深度加固版)
-# 加固：GitHub 离线 300s 冷却防卡死、容器 systemd 226/NAMESPACE 兼容
-# 加固：纯 IPv6 短路、keep 模式全量回滚、磁盘满写失败保护、EOF 防死循环
-# 加固：UUID/BBR 降级兼容、iptables 原子保存、EXIT 清理、卸载顺序防竞态
+# E-Shoes 代理节点一键管理脚本 (v4.6.7 — VPS UI 渲染与性能深度优化版)
+# 优化：纯 Bash 零子进程列宽计算与截断 (移除 python3/tr/sed 高频 fork)
+# 优化：整屏内存缓冲原子刷新，消除高延迟 SSH 下的闪屏与逐行卡顿
+# 优化：启动三路并行探测 (IPv4/IPv6/内核版本) + 防火墙/版本/配置内存缓存
+# 优化：ufw/nftables 重复探测合并，菜单切换毫秒级响应
 # ======================================================================
 
 # ================== 颜色代码与风格统一 ==================
@@ -35,7 +36,7 @@ IP_SYNC_TIMER="/etc/systemd/system/shoes-ip-sync.timer"
 LIMITS_CONF="/etc/security/limits.d/98-shoes-limits.conf"
 SYSCTL_CONF="/etc/sysctl.d/98-shoes-tuning.conf"
 LOCK_FILE="/run/shoes-manage.lock"
-IP_SYNC_VER="4.6.6"
+IP_SYNC_VER="4.6.7"
 SHOES_USER="shoes"
 GH_DL_PREFIX="https://github.com"
 
@@ -52,8 +53,64 @@ CACHED_LIVE_V6=""
 CACHED_LATEST_VER=""
 CORE_UPDATE_STATE=""
 CORE_CHECK_TS=0
+CACHED_FW_STATUS=""
+CACHED_LOCAL_VER=""
+HAS_UTF8_BASH=0
+UI_BUF=""
+UI_BUFFERED=0
 LOCK_DEPTH=0
 ACTIVE_TMP_PATHS=()
+
+init_utf8_locale() {
+    local _t="中"
+    if [[ ${#_t} -eq 1 ]]; then
+        HAS_UTF8_BASH=1
+        return 0
+    fi
+    local orig_ctype="${LC_CTYPE:-}" loc
+    for loc in "C.UTF-8" "en_US.UTF-8" "C.utf8" "en_US.utf8"; do
+        export LC_CTYPE="$loc"
+        _t="中"
+        if [[ ${#_t} -eq 1 ]]; then
+            HAS_UTF8_BASH=1
+            return 0
+        fi
+    done
+    if [[ -n "$orig_ctype" ]]; then
+        export LC_CTYPE="$orig_ctype"
+    else
+        unset LC_CTYPE
+    fi
+    HAS_UTF8_BASH=0
+}
+
+invalidate_ui_caches() {
+    CACHED_FW_STATUS=""
+    CACHED_LOCAL_VER=""
+}
+
+ui_reset() {
+    UI_BUF=""
+    UI_BUFFERED=1
+}
+
+ui_line() {
+    if (( UI_BUFFERED == 1 )); then
+        UI_BUF+="$1"$'\n'
+    else
+        echo -e "$1"
+    fi
+}
+
+ui_flush() {
+    UI_BUFFERED=0
+    if [[ -t 1 ]]; then
+        printf '\033[2J\033[H%b' "$UI_BUF"
+    else
+        printf '%b' "$UI_BUF"
+    fi
+    UI_BUF=""
+}
 
 cleanup_on_exit() {
     local p
@@ -349,6 +406,13 @@ get_local_version() {
     fi
 }
 
+get_local_version_cached() {
+    if [[ -z "$CACHED_LOCAL_VER" ]]; then
+        CACHED_LOCAL_VER=$(get_local_version)
+    fi
+    printf '%s' "$CACHED_LOCAL_VER"
+}
+
 is_valid_semver_tag() {
     [[ "$1" =~ ^[0-9]+\.[0-9]+([.0-9A-Za-z_-]*)$ ]]
 }
@@ -414,7 +478,7 @@ fetch_latest_version_quiet() {
         return 0
     fi
 
-    loc_ver=$(curl -fsSL -H "Accept: application/vnd.github+json" -A "eshoes-updater/4.6.6" \
+    loc_ver=$(curl -fsSL -H "Accept: application/vnd.github+json" -A "eshoes-updater/4.6.7" \
         --connect-timeout 2 --max-time 3 \
         "https://api.github.com/repos/cfal/shoes/releases/latest" 2>/dev/null \
         | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v?[^"]+"' | head -n 1 \
@@ -428,7 +492,7 @@ fetch_latest_version_quiet() {
 
 refresh_core_update_state() {
     local ver_str local_ver
-    ver_str=$(get_local_version)
+    ver_str=$(get_local_version_cached)
     if [[ "$ver_str" == "未安装" ]]; then
         CORE_UPDATE_STATE="not_installed"
         return 0
@@ -471,7 +535,8 @@ format_core_ver_disp() {
         not_installed)
             if [[ -n "$CACHED_LATEST_VER" ]]; then
                 candidate="${YELLOW}未安装${RESET} ${GRAY}(v${CACHED_LATEST_VER})${RESET}"
-                if (( $(str_display_width "$candidate") <= 18 )); then
+                str_display_width_to_reply "$candidate"
+                if (( REPLY <= 18 )); then
                     echo "$candidate"
                     return
                 fi
@@ -480,7 +545,8 @@ format_core_ver_disp() {
             ;;
         outdated)
             candidate="${YELLOW}${ver_str}${RESET} ${GREEN}→ v${CACHED_LATEST_VER}${RESET}"
-            if (( $(str_display_width "$candidate") <= 18 )); then
+            str_display_width_to_reply "$candidate"
+            if (( REPLY <= 18 )); then
                 echo "$candidate"
             else
                 echo "${YELLOW}${ver_str}${RESET} ${GREEN}(可更新)${RESET}"
@@ -506,11 +572,11 @@ render_core_update_banner() {
     local in_service_menu="${1:-0}"
     [[ "$CORE_UPDATE_STATE" == "outdated" && -n "$CACHED_LATEST_VER" ]] || return 0
     local ver_str
-    ver_str=$(get_local_version)
+    ver_str=$(get_local_version_cached)
     if [[ "$in_service_menu" == "1" ]]; then
-        echo -e "  ${YELLOW}↑ 发现 Shoes 新内核版本: ${WHITE}${ver_str}${YELLOW} → ${GREEN}v${CACHED_LATEST_VER}${YELLOW}，请选择 [1] 立即无损升级！${RESET}"
+        ui_line "  ${YELLOW}↑ 发现 Shoes 新内核: ${WHITE}${ver_str}${YELLOW} → ${GREEN}v${CACHED_LATEST_VER}${YELLOW}，请选择 [1] 立即无损升级！${RESET}"
     else
-        echo -e "  ${YELLOW}↑ 发现 Shoes 新内核版本: ${WHITE}${ver_str}${YELLOW} → ${GREEN}v${CACHED_LATEST_VER}${YELLOW}，请进入 [3] → [1] 无损升级！${RESET}"
+        ui_line "  ${YELLOW}↑ 发现 Shoes 新内核: ${WHITE}${ver_str}${YELLOW} → ${GREEN}v${CACHED_LATEST_VER}${YELLOW}，请进 [3]→[1] 无损升级！${RESET}"
     fi
 }
 
@@ -593,180 +659,226 @@ is_valid_ss2022_key() {
     fi
 }
 
-# 计算包含 ANSI 颜色、CJK 汉字及 4 字节国旗/Emoji 的真实终端显示列宽
-str_display_width() {
-    local esc=$'\033'
-    local s clean_sym ascii_str non_ascii
-    s=$(printf "%b" "$1" | sed -E "s/${esc}\[[0-9;]*[a-zA-Z]//g")
-    clean_sym=$(printf "%s" "$s" | sed 's/[●○✔→↑—─━│╭╮╰╯├┤┬┴┼]/X/g')
-
-    ascii_str=$(printf "%s" "$clean_sym" | LC_ALL=C tr -cd '\000-\177')
-    local ascii_len=${#ascii_str}
-    non_ascii=$(printf "%s" "$clean_sym" | LC_ALL=C tr -d '\000-\177')
-    if [[ -z "$non_ascii" ]]; then
-        echo "$ascii_len"
-        return
-    fi
-
-    if command -v python3 >/dev/null 2>&1; then
-        local py_w
-        py_w=$(python3 - "$clean_sym" <<'PY' 2>/dev/null
-import sys, unicodedata
-s = sys.argv[1]
-w, i, n = 0, 0, len(s)
-while i < n:
-    cp = ord(s[i])
-    if 0x1F1E6 <= cp <= 0x1F1FF and i + 1 < n and 0x1F1E6 <= ord(s[i+1]) <= 0x1F1FF:
-        w += 2; i += 2; continue
-    if cp in (0x200D, 0xFE0F):
-        i += 1; continue
-    eaw = unicodedata.east_asian_width(s[i])
-    w += 2 if eaw in ('W', 'F') or cp >= 0x1F300 else 1
-    i += 1
-print(w)
-PY
-)
-        if [[ "$py_w" =~ ^[0-9]+$ ]]; then
-            echo "$py_w"
-            return
-        fi
-    fi
-
-    # 无 python3 时的 UTF-8 启发式回退：区分 CJK (3B->2列) 与 4B Emoji (含成对国旗区域指示符)
-    local rem_chars rem_bytes emoji4 cjk
-    rem_chars=$(LC_ALL=C.UTF-8 bash -c 'printf "%s" "${#1}"' _ "$non_ascii" 2>/dev/null || echo "${#non_ascii}")
-    rem_bytes=$(printf "%s" "$non_ascii" | LC_ALL=C wc -c)
-    emoji4=$(( rem_bytes - 3 * rem_chars ))
-    (( emoji4 < 0 )) && emoji4=0
-    cjk=$(( rem_chars - emoji4 ))
-    (( cjk < 0 )) && cjk=0
-    echo $(( ascii_len + cjk * 2 + emoji4 * 2 ))
+# 纯 Bash 零子进程：剥离 ANSI 转义序列并写入 REPLY
+strip_ansi_to_reply() {
+    local esc=$'\033' s
+    printf -v s '%b' "$1"
+    while [[ "$s" =~ (${esc}\[[0-9\;]*[a-zA-Z]) ]]; do
+        s="${s//"${BASH_REMATCH[1]}"/}"
+    done
+    REPLY="$s"
 }
 
-# 按指定终端列宽填充单元格
-pad_cell() {
+_byte_len_to_reply() {
+    local LC_ALL=C
+    REPLY=${#1}
+}
+
+_is_flag_ri() {
+    local LC_ALL=C
+    [[ "${1:0:3}" == $'\xf0\x9f\x87' ]]
+}
+
+# 纯 Bash 零子进程：计算终端真实显示列宽并写入 REPLY
+str_display_width_to_reply() {
+    strip_ansi_to_reply "$1"
+    local s="$REPLY"
+    if [[ -z "$s" ]]; then
+        REPLY=0
+        return 0
+    fi
+    local char_len=${#s}
+    _byte_len_to_reply "$s"
+    local byte_len=$REPLY
+    if (( byte_len == char_len )); then
+        REPLY=$char_len
+        return 0
+    fi
+
+    if (( HAS_UTF8_BASH == 1 )); then
+        local w=0 i=0 ch ch_bytes
+        local zwj=$'\xe2\x80\x8d' vs16=$'\xef\xb8\x8f'
+        while (( i < char_len )); do
+            ch="${s:i:1}"
+            _byte_len_to_reply "$ch"
+            ch_bytes=$REPLY
+            if (( ch_bytes <= 2 )); then
+                w=$(( w + 1 ))
+            elif (( ch_bytes == 3 )); then
+                if [[ "$ch" == "$zwj" || "$ch" == "$vs16" ]]; then
+                    :
+                elif [[ "$ch" == [●○✔→↑—─━│╭╮╰╯├┤┬┴┼] ]]; then
+                    w=$(( w + 1 ))
+                else
+                    w=$(( w + 2 ))
+                fi
+            else
+                if _is_flag_ri "$ch"; then
+                    w=$(( w + 1 ))
+                else
+                    w=$(( w + 2 ))
+                fi
+            fi
+            i=$(( i + 1 ))
+        done
+        REPLY=$w
+        return 0
+    fi
+
+    # 极端无 UTF-8 locale 时的纯 Bash 字节扫描回退（同样零子进程）
+    local w=0 i=0 b hex
+    local LC_ALL=C
+    while (( i < byte_len )); do
+        printf -v hex '%02x' "'${s:i:1}"
+        b=$(( 16#$hex ))
+        if (( b < 0x80 )); then
+            w=$(( w + 1 )); i=$(( i + 1 ))
+        elif (( (b & 0xE0) == 0xC0 )); then
+            w=$(( w + 1 )); i=$(( i + 2 ))
+        elif (( (b & 0xF0) == 0xE0 )); then
+            local c3="${s:i:3}"
+            if [[ "$c3" == $'\xe2\x80\x8d' || "$c3" == $'\xef\xb8\x8f' ]]; then
+                :
+            elif [[ "$c3" == $'\xe2\x97\x8f' || "$c3" == $'\xe2\x97\x8b' || "$c3" == $'\xe2\x9c\x94' || "$c3" == $'\xe2\x86\x92' || "$c3" == $'\xe2\x86\x91' || "$c3" == $'\xe2\x80\x94' || "$c3" == $'\xe2\x94\x80' || "$c3" == $'\xe2\x94\x81' || "$c3" == $'\xe2\x94\x82' || "$c3" == $'\xe2\x95\xad' || "$c3" == $'\xe2\x95\xae' || "$c3" == $'\xe2\x95\xb0' || "$c3" == $'\xe2\x95\xaf' || "$c3" == $'\xe2\x94\x9c' || "$c3" == $'\xe2\x94\xa4' || "$c3" == $'\xe2\x94\xac' || "$c3" == $'\xe2\x94\xb4' || "$c3" == $'\xe2\x94\xbc' ]]; then
+                w=$(( w + 1 ))
+            else
+                w=$(( w + 2 ))
+            fi
+            i=$(( i + 3 ))
+        elif (( (b & 0xF8) == 0xF0 )); then
+            if [[ "${s:i:3}" == $'\xf0\x9f\x87' ]]; then
+                w=$(( w + 1 ))
+            else
+                w=$(( w + 2 ))
+            fi
+            i=$(( i + 4 ))
+        else
+            w=$(( w + 1 )); i=$(( i + 1 ))
+        fi
+    done
+    REPLY=$w
+}
+
+str_display_width() {
+    str_display_width_to_reply "$1"
+    printf '%s\n' "$REPLY"
+}
+
+# 按指定终端列宽填充单元格（零子进程版本写入 REPLY）
+pad_cell_to_reply() {
     local text="$1"
     local target_w="$2"
-    local w pad
-    w=$(str_display_width "$text")
-    pad=$(( target_w - w ))
-    (( pad < 0 )) && pad=0
-    printf "%b%*s" "$text" "$pad" ""
+    local pad spaces=""
+    str_display_width_to_reply "$text"
+    pad=$(( target_w - REPLY ))
+    if (( pad > 0 )); then
+        printf -v spaces "%*s" "$pad" ""
+    fi
+    REPLY="${text}${spaces}"
+}
+
+pad_cell() {
+    pad_cell_to_reply "$1" "$2"
+    printf '%b' "$REPLY"
 }
 
 # 双栏状态行输出
 print_kv_2col() {
-    local left
-    left=$(pad_cell "$1" 29)
-    echo -e "  ${left}  ${GRAY}│${RESET}  $2"
+    pad_cell_to_reply "$1" 29
+    ui_line "  ${REPLY}  ${GRAY}│${RESET}  $2"
 }
 
 # 3列表格行输出 (总宽 67 列)
 print_ip_table_row() {
     local c1 c2 c3
-    c1=$(pad_cell "$1" 8)
-    c2=$(pad_cell "$2" 23)
-    c3=$(pad_cell "$3" 24)
-    echo -e "  ${GRAY}│${RESET} ${c1} ${GRAY}│${RESET} ${c2} ${GRAY}│${RESET} ${c3} ${GRAY}│${RESET}"
+    pad_cell_to_reply "$1" 8; c1="$REPLY"
+    pad_cell_to_reply "$2" 23; c2="$REPLY"
+    pad_cell_to_reply "$3" 24; c3="$REPLY"
+    ui_line "  ${GRAY}│${RESET} ${c1} ${GRAY}│${RESET} ${c2} ${GRAY}│${RESET} ${c3} ${GRAY}│${RESET}"
 }
 
-# 按终端显示列宽优雅缩写超长文本 / DDNS 域名 / 中文前缀
-shorten_middle() {
+# 纯 Bash 零子进程：按终端显示列宽优雅缩写超长文本 / DDNS 域名 / 中文前缀 (写入 REPLY)
+shorten_middle_to_reply() {
     local str="$1"
     local max_w="${2:-22}"
-    [[ -z "$str" ]] && { echo ""; return; }
+    if [[ -z "$str" ]]; then
+        REPLY=""
+        return 0
+    fi
 
-    local non_ascii
-    non_ascii=$(printf "%s" "$str" | LC_ALL=C tr -d '\000-\177')
-    if [[ -z "$non_ascii" ]]; then
-        if (( ${#str} <= max_w )); then
-            echo "$str"
+    local char_len=${#str}
+    _byte_len_to_reply "$str"
+    local byte_len=$REPLY
+    if (( byte_len == char_len )); then
+        if (( char_len <= max_w )); then
+            REPLY="$str"
         else
             local side_w=$(( (max_w - 2) / 2 ))
             (( side_w < 2 )) && side_w=2
-            echo "${str:0:$side_w}..${str: -$side_w}"
+            REPLY="${str:0:$side_w}..${str: -$side_w}"
         fi
-        return
-    fi
-
-    if command -v python3 >/dev/null 2>&1; then
-        local py_out
-        py_out=$(python3 - "$str" "$max_w" <<'PY' 2>/dev/null
-import sys, unicodedata
-s = sys.argv[1]
-max_w = int(sys.argv[2])
-def char_w(ch):
-    cp = ord(ch)
-    if cp in (0x200D, 0xFE0F):
         return 0
-    eaw = unicodedata.east_asian_width(ch)
-    return 2 if eaw in ('W', 'F') or cp >= 0x1F300 or (0x1F1E6 <= cp <= 0x1F1FF) else 1
-def tok_list(text):
-    tokens, i, n = [], 0, len(text)
-    while i < n:
-        cp = ord(text[i])
-        if 0x1F1E6 <= cp <= 0x1F1FF and i + 1 < n and 0x1F1E6 <= ord(text[i+1]) <= 0x1F1FF:
-            tokens.append((text[i:i+2], 2)); i += 2
-        else:
-            tokens.append((text[i], char_w(text[i]))); i += 1
-    return tokens
-toks = tok_list(s)
-if sum(w for _, w in toks) <= max_w:
-    print(s)
-else:
-    side_w = max(2, (max_w - 2) // 2)
-    left, lw = [], 0
-    for t, w in toks:
-        if lw + w <= side_w:
-            left.append(t); lw += w
-        else:
-            break
-    right, rw = [], 0
-    for t, w in reversed(toks):
-        if rw + w <= side_w:
-            right.append(t); rw += w
-        else:
-            break
-    if not left and toks:
-        left.append(toks[0][0])
-    if not right and toks:
-        right.append(toks[-1][0])
-    print("".join(left) + ".." + "".join(reversed(right)))
-PY
-)
-        if [[ -n "$py_out" ]]; then
-            echo "$py_out"
-            return
-        fi
     fi
 
-    if (( $(str_display_width "$str") <= max_w )); then
-        echo "$str"
-        return
+    str_display_width_to_reply "$str"
+    if (( REPLY <= max_w )); then
+        REPLY="$str"
+        return 0
     fi
+
     local side_w=$(( (max_w - 2) / 2 ))
     (( side_w < 2 )) && side_w=2
-    local len=${#str}
-    local left="" right="" i ch
-    for (( i=0; i<len; i++ )); do
-        ch="${str:i:1}"
-        if (( $(str_display_width "${left}${ch}") <= side_w )); then
-            left+="$ch"
-        else
-            break
-        fi
-    done
-    for (( i=len-1; i>=0; i-- )); do
-        ch="${str:i:1}"
-        if (( $(str_display_width "${ch}${right}") <= side_w )); then
-            right="${ch}${right}"
-        else
-            break
-        fi
-    done
-    [[ -z "$left" ]] && left="${str:0:1}"
-    [[ -z "$right" ]] && right="${str: -1}"
-    echo "${left}..${right}"
+
+    if (( HAS_UTF8_BASH == 1 )); then
+        local toks=() tok_w=()
+        local i=0 ch ch2
+        while (( i < char_len )); do
+            ch="${str:i:1}"
+            _byte_len_to_reply "$ch"
+            if (( REPLY == 4 )) && _is_flag_ri "$ch" && (( i + 1 < char_len )); then
+                ch2="${str:i+1:1}"
+                if _is_flag_ri "$ch2"; then
+                    toks+=("${ch}${ch2}")
+                    tok_w+=(2)
+                    i=$(( i + 2 ))
+                    continue
+                fi
+            fi
+            str_display_width_to_reply "$ch"
+            toks+=("$ch")
+            tok_w+=("$REPLY")
+            i=$(( i + 1 ))
+        done
+
+        local left="" right="" lw=0 rw=0 n=${#toks[@]}
+        for (( i=0; i<n; i++ )); do
+            if (( lw + tok_w[i] <= side_w )); then
+                left+="${toks[$i]}"
+                lw=$(( lw + tok_w[i] ))
+            else
+                break
+            fi
+        done
+        for (( i=n-1; i>=0; i-- )); do
+            if (( rw + tok_w[i] <= side_w )); then
+                right="${toks[$i]}${right}"
+                rw=$(( rw + tok_w[i] ))
+            else
+                break
+            fi
+        done
+        [[ -z "$left" && $n -gt 0 ]] && left="${toks[0]}"
+        [[ -z "$right" && $n -gt 0 ]] && right="${toks[$((n-1))]}"
+        REPLY="${left}..${right}"
+        return 0
+    fi
+
+    REPLY="$str"
+}
+
+shorten_middle() {
+    shorten_middle_to_reply "$1" "${2:-22}"
+    printf '%s\n' "$REPLY"
 }
 
 format_ipv6_short() {
@@ -908,9 +1020,13 @@ pick_vless_port() {
 # ================== 增强型智能防火墙探测与自动放行模块 ==================
 detect_firewall() {
     if command -v ufw >/dev/null 2>&1; then
-        if LANG=C ufw status 2>/dev/null | grep -qiE "Status:\s*active" || \
-           ufw status 2>/dev/null | grep -qE "激活|active" || \
-           grep -qi "^ENABLED=yes" /etc/ufw/ufw.conf 2>/dev/null; then
+        if grep -qi "^ENABLED=yes" /etc/ufw/ufw.conf 2>/dev/null; then
+            echo "ufw"
+            return
+        fi
+        local ufw_out
+        ufw_out=$(LANG=C ufw status 2>/dev/null || true)
+        if [[ "$ufw_out" =~ Status:[[:space:]]*active ]] || [[ "$ufw_out" == *"激活"* ]]; then
             echo "ufw"
             return
         fi
@@ -923,10 +1039,12 @@ detect_firewall() {
         fi
     fi
 
+    local has_nft_input=0
     if command -v nft >/dev/null 2>&1; then
         local nft_rules
         nft_rules=$(nft list ruleset 2>/dev/null)
         if [[ -n "$nft_rules" ]] && echo "$nft_rules" | grep -q "hook input"; then
+            has_nft_input=1
             if systemctl is-active --quiet nftables 2>/dev/null || \
                echo "$nft_rules" | grep -qiE "policy drop|policy reject|drop|reject"; then
                 if ! command -v iptables >/dev/null 2>&1 || systemctl is-active --quiet nftables 2>/dev/null; then
@@ -948,14 +1066,19 @@ detect_firewall() {
         fi
     fi
 
-    if command -v nft >/dev/null 2>&1; then
-        if nft list ruleset 2>/dev/null | grep -q "hook input"; then
-            echo "nftables"
-            return
-        fi
+    if (( has_nft_input == 1 )); then
+        echo "nftables"
+        return
     fi
 
     echo "none"
+}
+
+detect_firewall_cached() {
+    if [[ -z "$CACHED_FW_STATUS" ]]; then
+        CACHED_FW_STATUS=$(detect_firewall)
+    fi
+    printf '%s' "$CACHED_FW_STATUS"
 }
 
 # 列出所有包含 hook input 的 (family, table, chain)，过滤仅保留 ip/ip6/inet 表
@@ -1136,6 +1259,7 @@ sync_firewall_ports() {
     echo -e "${YELLOW}--> 正在探测本机防火墙状态...${RESET}"
     local fw_type
     fw_type=$(detect_firewall)
+    CACHED_FW_STATUS="$fw_type"
 
     if [[ "$fw_type" == "none" ]]; then
         echo -e "${GREEN}未检测到启用中的拦截型防火墙 (默认策略为全放行，无需修改规则；如使用云厂商安全组请确保放行 ${active_str})。${RESET}"
@@ -1250,6 +1374,58 @@ get_public_ipv6() {
         fi
     done
     echo ""
+}
+
+probe_dual_stack_ips() {
+    local probe_dir
+    probe_dir=$(mktemp -d /tmp/shoes_probe.XXXXXX) || {
+        CACHED_LIVE_V4=$(get_public_ipv4)
+        CACHED_LIVE_V6=$(get_public_ipv6)
+        return 0
+    }
+    ACTIVE_TMP_PATHS+=("$probe_dir")
+    get_public_ipv4 > "$probe_dir/v4" &
+    local pid4=$!
+    get_public_ipv6 > "$probe_dir/v6" &
+    local pid6=$!
+    wait "$pid4" "$pid6" 2>/dev/null || true
+    CACHED_LIVE_V4=$(cat "$probe_dir/v4" 2>/dev/null || true)
+    CACHED_LIVE_V6=$(cat "$probe_dir/v6" 2>/dev/null || true)
+    rm -rf "$probe_dir"
+}
+
+startup_parallel_probe() {
+    [[ -t 1 ]] && echo -e "${GRAY}正在初始化面板（并行检测公网 IP 与内核版本）...${RESET}"
+    local probe_dir
+    probe_dir=$(mktemp -d /tmp/shoes_probe.XXXXXX) || {
+        sync_dynamic_ip "startup"
+        check_core_update
+        return 0
+    }
+    ACTIVE_TMP_PATHS+=("$probe_dir")
+
+    get_public_ipv4 > "$probe_dir/v4" &
+    local pid4=$!
+    get_public_ipv6 > "$probe_dir/v6" &
+    local pid6=$!
+    fetch_latest_version_quiet > "$probe_dir/ver" 2>/dev/null &
+    local pidv=$!
+
+    wait "$pid4" "$pid6" "$pidv" 2>/dev/null || true
+
+    local p_v4 p_v6 p_ver
+    p_v4=$(cat "$probe_dir/v4" 2>/dev/null || true)
+    p_v6=$(cat "$probe_dir/v6" 2>/dev/null || true)
+    p_ver=$(cat "$probe_dir/ver" 2>/dev/null || true)
+    rm -rf "$probe_dir"
+
+    CACHED_LIVE_V4="$p_v4"
+    CACHED_LIVE_V6="$p_v6"
+    CORE_CHECK_TS=$(date +%s 2>/dev/null || echo 0)
+    [[ -n "$p_ver" ]] && CACHED_LATEST_VER="$p_ver"
+
+    sync_dynamic_ip "startup" "$p_v4" "$p_v6" "1"
+    refresh_core_update_state
 }
 
 extract_link_ipv4() {
@@ -1632,6 +1808,7 @@ apply_config_and_restart() {
     # 先放行新端口再重启，确保服务启动瞬间新端口已通，且不提前关闭旧端口
     local fw_type
     fw_type=$(detect_firewall)
+    CACHED_FW_STATUS="$fw_type"
     fw_open_active_ports "$fw_type"
 
     systemctl restart shoes
@@ -1684,7 +1861,7 @@ setup_ip_sync_timer() {
 
     cat > "${IP_SYNC_BIN}.tmp.$$" <<'SYNC_EOF'
 #!/bin/bash
-# SHOES_IP_SYNC_VER=4.6.6
+# SHOES_IP_SYNC_VER=4.6.7
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 SHOES_CONF_DIR="/etc/shoes"
@@ -1909,11 +2086,18 @@ EOF
 
 sync_dynamic_ip() {
     local mode="$1" # cron | startup | verbose
+    local pre_v4="${2:-}"
+    local pre_v6="${3:-}"
+    local has_pre="${4:-0}"
 
     if [[ ! -f "${SHOES_ENV_FILE}" ]]; then
         if [[ "$mode" == "startup" ]]; then
-            CACHED_LIVE_V4=$(get_public_ipv4)
-            CACHED_LIVE_V6=$(get_public_ipv6)
+            if [[ "$has_pre" == "1" ]]; then
+                CACHED_LIVE_V4="$pre_v4"
+                CACHED_LIVE_V6="$pre_v6"
+            else
+                probe_dual_stack_ips
+            fi
             return 0
         fi
         [[ "$mode" == "verbose" ]] && echo -e "\n${YELLOW}配置文件不存在，请先执行安装步骤。${RESET}"
@@ -1928,11 +2112,17 @@ sync_dynamic_ip() {
 
     # 先无锁进行网络探测，避免持锁阻塞后台进程
     local live_v4 live_v6 has_v6_net=0
-    live_v4=$(get_public_ipv4)
-    live_v6=$(get_public_ipv6)
+    if [[ "$has_pre" == "1" ]]; then
+        live_v4="$pre_v4"
+        live_v6="$pre_v6"
+        CACHED_LIVE_V4="$live_v4"
+        CACHED_LIVE_V6="$live_v6"
+    else
+        probe_dual_stack_ips
+        live_v4="$CACHED_LIVE_V4"
+        live_v6="$CACHED_LIVE_V6"
+    fi
     has_global_ipv6 && has_v6_net=1
-    CACHED_LIVE_V4="$live_v4"
-    CACHED_LIVE_V6="$live_v6"
 
     acquire_lock || return 1
     load_env_file || { release_lock; return 1; }
@@ -2069,7 +2259,7 @@ get_latest_version() {
 
     for mode in "v4" "auto"; do
         [[ "$mode" == "v4" ]] && curl_opts=("-4") || curl_opts=()
-        loc_ver=$(curl "${curl_opts[@]}" -fsSL -H "Accept: application/vnd.github+json" -A "eshoes-updater/4.6.6" \
+        loc_ver=$(curl "${curl_opts[@]}" -fsSL -H "Accept: application/vnd.github+json" -A "eshoes-updater/4.6.7" \
             --connect-timeout 6 --max-time 10 "https://api.github.com/repos/cfal/shoes/releases/latest" 2>/dev/null \
             | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v?[^"]+"' | head -n 1 \
             | sed -E 's/.*"v?([^"]+)"/\1/' | tr -d '\r\n[:space:]')
@@ -2267,8 +2457,9 @@ download_shoes_smart() {
         return 1
     fi
     rm -rf "$work_tmp"
+    CACHED_LOCAL_VER=""
     refresh_core_update_state
-    echo -e "${GREEN}${variant_label} 版本部署并通过校验！当前核心版本: $(get_local_version)${RESET}"
+    echo -e "${GREEN}${variant_label} 版本部署并通过校验！当前核心版本: $(get_local_version_cached)${RESET}"
     return 0
 }
 
@@ -2552,6 +2743,7 @@ EOF
         echo -e "${YELLOW}--> 正在生成节点订阅链接 (VLESS/AnyTLS 仅保留 IPv4)...${RESET}"
         generate_links
         setup_ip_sync_timer
+        invalidate_ui_caches
         refresh_core_update_state
 
         echo -e "\n${GREEN}Shoes 部署完成！当前分配端口均在 20300 之后：${RESET}"
@@ -2580,6 +2772,7 @@ EOF
             systemctl restart shoes >/dev/null 2>&1 || true
         fi
         rm -f "$k_conf_bak" "$k_env_bak" "$k_cert_bak" "$k_key_bak" "$k_svc_bak"
+        invalidate_ui_caches
         refresh_core_update_state
         return 1
     fi
@@ -2639,24 +2832,30 @@ change_ports_menu() {
 
     while true; do
         load_env_file
-        clear
-        local fw_status active_socks_p=""
-        fw_status=$(detect_firewall)
+        local fw_status active_socks_p="" fw_line
+        fw_status=$(detect_firewall_cached)
         [[ "$SOCKS_ENABLED" == "1" ]] && active_socks_p="$SOCKS_PORT"
+        if [[ "$fw_status" == "none" ]]; then
+            fw_line="${GREEN}● 未启用 (默认全放行)${RESET}"
+        else
+            fw_line="${YELLOW}● ${fw_status}${RESET} ${GRAY}(自动同步放行新端口)${RESET}"
+        fi
 
-        echo -e "${LINE_HEAVY}"
-        echo -e "  ${CYAN}修改协议端口${RESET}  ${GRAY}(安全范围 ${PORT_MIN}-${PORT_MAX})${RESET}"
-        echo -e "${LINE_HEAVY}"
-        echo -e "  ${GRAY}防护状态 :${RESET} $( [[ "$fw_status" == "none" ]] && echo -e "${GREEN}● 未启用 (默认全放行)${RESET}" || echo -e "${YELLOW}● ${fw_status}${RESET} ${GRAY}(自动同步放行新端口)${RESET}" )"
-        echo -e "  ${GRAY}当前端口 :${RESET} ${WHITE}SS${RESET} ${CYAN}${SS_PORT}${RESET}  ${GRAY}|${RESET}  ${WHITE}VLESS${RESET} ${CYAN}${VLESS_PORT}${RESET}  ${GRAY}|${RESET}  ${WHITE}AnyTLS${RESET} ${CYAN}${ANYTLS_PORT}${RESET}"
-        echo -e "${LINE_LIGHT}"
-        echo -e "  ${CYAN}1.${RESET} ${WHITE}修改 SS-2022 端口${RESET}        ${GRAY}(当前: ${SS_PORT})${RESET}"
-        echo -e "  ${CYAN}2.${RESET} ${WHITE}修改 VLESS-Reality 端口${RESET}  ${GRAY}(当前: ${VLESS_PORT})${RESET}"
-        echo -e "  ${CYAN}3.${RESET} ${WHITE}修改 AnyTLS 端口${RESET}         ${GRAY}(当前: ${ANYTLS_PORT})${RESET}"
-        echo -e "  ${CYAN}4.${RESET} ${WHITE}随机重置全部协议端口${RESET}     ${GRAY}(自动避开占用端口)${RESET}"
-        echo -e "${LINE_LIGHT}"
-        echo -e "  ${CYAN}0.${RESET} ${WHITE}返回上级菜单${RESET}"
-        echo -e "${LINE_HEAVY}"
+        ui_reset
+        ui_line "${LINE_HEAVY}"
+        ui_line "  ${CYAN}修改协议端口${RESET}  ${GRAY}(安全范围 ${PORT_MIN}-${PORT_MAX})${RESET}"
+        ui_line "${LINE_HEAVY}"
+        ui_line "  ${GRAY}防护状态 :${RESET} ${fw_line}"
+        ui_line "  ${GRAY}当前端口 :${RESET} ${WHITE}SS${RESET} ${CYAN}${SS_PORT}${RESET}  ${GRAY}|${RESET}  ${WHITE}VLESS${RESET} ${CYAN}${VLESS_PORT}${RESET}  ${GRAY}|${RESET}  ${WHITE}AnyTLS${RESET} ${CYAN}${ANYTLS_PORT}${RESET}"
+        ui_line "${LINE_LIGHT}"
+        ui_line "  ${CYAN}1.${RESET} ${WHITE}修改 SS-2022 端口${RESET}        ${GRAY}(当前: ${SS_PORT})${RESET}"
+        ui_line "  ${CYAN}2.${RESET} ${WHITE}修改 VLESS-Reality 端口${RESET}  ${GRAY}(当前: ${VLESS_PORT})${RESET}"
+        ui_line "  ${CYAN}3.${RESET} ${WHITE}修改 AnyTLS 端口${RESET}         ${GRAY}(当前: ${ANYTLS_PORT})${RESET}"
+        ui_line "  ${CYAN}4.${RESET} ${WHITE}随机重置全部协议端口${RESET}     ${GRAY}(自动避开占用端口)${RESET}"
+        ui_line "${LINE_LIGHT}"
+        ui_line "  ${CYAN}0.${RESET} ${WHITE}返回上级菜单${RESET}"
+        ui_line "${LINE_HEAVY}"
+        ui_flush
         echo -ne "  ${WHITE}请选择操作 [0-4]: ${RESET}"
         read -r p_choice || return 0
 
@@ -2792,7 +2991,6 @@ socks5_menu() {
     while true; do
         load_env_file
 
-        clear
         local s5_stat_disp s5_port_disp s5_auth_disp
         if [[ "$SOCKS_ENABLED" == "1" ]] && [[ -n "$SOCKS_PORT" ]]; then
             s5_stat_disp="${GREEN}● 已开启${RESET}"
@@ -2804,20 +3002,22 @@ socks5_menu() {
             s5_auth_disp="${GRAY}—${RESET}"
         fi
 
-        echo -e "${LINE_HEAVY}"
-        echo -e "  ${CYAN}SOCKS5 独立出口管理${RESET}  ${GRAY}(仅单独开关，不改动原有默认节点)${RESET}"
-        echo -e "${LINE_HEAVY}"
+        ui_reset
+        ui_line "${LINE_HEAVY}"
+        ui_line "  ${CYAN}SOCKS5 独立出口管理${RESET}  ${GRAY}(仅单独开关，不改动原有默认节点)${RESET}"
+        ui_line "${LINE_HEAVY}"
         print_kv_2col "${GRAY}当前状态 :${RESET} ${s5_stat_disp}" "${GRAY}监听端口 :${RESET} ${s5_port_disp}"
-        echo -e "  ${GRAY}鉴权凭据 :${RESET} ${s5_auth_disp}"
-        echo -e "${LINE_LIGHT}"
-        echo -e "  ${CYAN}1.${RESET} ${WHITE}开启 SOCKS5 节点${RESET}      ${GRAY}— 一键启用并自动放行 TCP 端口${RESET}"
-        echo -e "  ${CYAN}2.${RESET} ${WHITE}关闭 SOCKS5 节点${RESET}      ${GRAY}— 停用 SOCKS5 并收回端口防火墙规则${RESET}"
-        echo -e "  ${CYAN}3.${RESET} ${WHITE}修改 SOCKS5 端口${RESET}      ${GRAY}— 单独更换监听端口并同步防火墙${RESET}"
-        echo -e "  ${CYAN}4.${RESET} ${WHITE}修改 / 重置账号密码${RESET}   ${GRAY}— 自定义或一键随机生成新鉴权凭据${RESET}"
-        echo -e "  ${CYAN}5.${RESET} ${WHITE}查看连接信息与测试命令${RESET} ${GRAY}— 输出 socks5:// 链接及 curl 验证命令${RESET}"
-        echo -e "${LINE_LIGHT}"
-        echo -e "  ${CYAN}0.${RESET} ${WHITE}返回主菜单${RESET}"
-        echo -e "${LINE_HEAVY}"
+        ui_line "  ${GRAY}鉴权凭据 :${RESET} ${s5_auth_disp}"
+        ui_line "${LINE_LIGHT}"
+        ui_line "  ${CYAN}1.${RESET} ${WHITE}开启 SOCKS5 节点${RESET}      ${GRAY}— 一键启用并自动放行 TCP 端口${RESET}"
+        ui_line "  ${CYAN}2.${RESET} ${WHITE}关闭 SOCKS5 节点${RESET}      ${GRAY}— 停用 SOCKS5 并收回端口防火墙规则${RESET}"
+        ui_line "  ${CYAN}3.${RESET} ${WHITE}修改 SOCKS5 端口${RESET}      ${GRAY}— 单独更换监听端口并同步防火墙${RESET}"
+        ui_line "  ${CYAN}4.${RESET} ${WHITE}修改 / 重置账号密码${RESET}   ${GRAY}— 自定义或一键随机生成新鉴权凭据${RESET}"
+        ui_line "  ${CYAN}5.${RESET} ${WHITE}查看连接信息与测试命令${RESET} ${GRAY}— 输出 socks5:// 链接及 curl 验证命令${RESET}"
+        ui_line "${LINE_LIGHT}"
+        ui_line "  ${CYAN}0.${RESET} ${WHITE}返回主菜单${RESET}"
+        ui_line "${LINE_HEAVY}"
+        ui_flush
         echo -ne "  ${WHITE}请选择操作 [0-5]: ${RESET}"
         read -r s5_choice || return 0
 
@@ -3142,21 +3342,26 @@ change_connect_host_menu() {
         return
     fi
 
+    local need_probe=1
     while true; do
         load_env_file
         local live_v4 live_v6 rec_v4 rec_v6 v4_cell v6_cell v4_stat v6_stat
-        live_v4=$(get_public_ipv4)
-        live_v6=$(get_public_ipv6)
-        CACHED_LIVE_V4="$live_v4"
-        CACHED_LIVE_V6="$live_v6"
+        if (( need_probe == 1 )); then
+            probe_dual_stack_ips
+            need_probe=0
+        fi
+        live_v4="$CACHED_LIVE_V4"
+        live_v6="$CACHED_LIVE_V6"
         rec_v4="${LAST_IPV4:-$(extract_link_ipv4)}"
         rec_v6="${LAST_IPV6:-$(extract_link_ipv6)}"
 
         if [[ -n "$CONNECT_HOST" ]]; then
-            v4_cell="${CYAN}$(shorten_middle "$CONNECT_HOST" 22)${RESET}"
+            shorten_middle_to_reply "$CONNECT_HOST" 22
+            v4_cell="${CYAN}${REPLY}${RESET}"
             v4_stat="${CYAN}● 固定地址${RESET}"
             [[ -n "$live_v4" ]] && v4_stat="${CYAN}● 固定${RESET} ${GRAY}(公网 ${live_v4})${RESET}"
-            if (( $(str_display_width "$v4_stat") > 24 )); then
+            str_display_width_to_reply "$v4_stat"
+            if (( REPLY > 24 )); then
                 v4_stat="${CYAN}● DDNS / 固定地址模式${RESET}"
             fi
         else
@@ -3186,31 +3391,33 @@ change_connect_host_menu() {
             v6_stat="${GRAY}— 未启用 IPv6 节点${RESET}"
         fi
 
-        clear
-        echo -e "${LINE_HEAVY}"
-        echo -e "  ${CYAN}动态 IP 同步与节点连接地址设置${RESET}"
-        echo -e "${LINE_HEAVY}"
-        echo -e "  ${GRAY}╭──────────┬─────────────────────────┬──────────────────────────╮${RESET}"
+        ui_reset
+        ui_line "${LINE_HEAVY}"
+        ui_line "  ${CYAN}动态 IP 同步与节点连接地址设置${RESET}"
+        ui_line "${LINE_HEAVY}"
+        ui_line "  ${GRAY}╭──────────┬─────────────────────────┬──────────────────────────╮${RESET}"
         print_ip_table_row "${GRAY}地址类型${RESET}" "${GRAY}当前节点地址 / 实时公网${RESET}" "${GRAY}追踪模式与同步状态${RESET}"
-        echo -e "  ${GRAY}├──────────┼─────────────────────────┼──────────────────────────┤${RESET}"
+        ui_line "  ${GRAY}├──────────┼─────────────────────────┼──────────────────────────┤${RESET}"
         print_ip_table_row "${CYAN}IPv4${RESET}" "$v4_cell" "$v4_stat"
         print_ip_table_row "${CYAN}IPv6${RESET}" "$v6_cell" "$v6_stat"
-        echo -e "  ${GRAY}╰──────────┴─────────────────────────┴──────────────────────────╯${RESET}"
-        [[ -n "$live_v6" ]] && (( ${#live_v6} > 22 )) && echo -e "  ${GRAY}完整 IPv6 : ${live_v6}${RESET}"
-        echo -e "${LINE_LIGHT}"
-        echo -e "  ${CYAN}1.${RESET} ${WHITE}立即强制刷新动态公网 IP${RESET}  ${GRAY}— 重新探测 IPv4/IPv6 并重写订阅链接${RESET}"
-        echo -e "  ${CYAN}2.${RESET} ${WHITE}绑定 DDNS 域名/指定地址${RESET}  ${GRAY}— 填入 DDNS 域名，换 IP 免重导订阅${RESET}"
-        echo -e "  ${CYAN}3.${RESET} ${WHITE}恢复自动追踪动态 IP 模式${RESET} ${GRAY}— 清除自定义域名，跟随实时公网 IP${RESET}"
-        echo -e "${LINE_LIGHT}"
-        echo -e "  ${CYAN}0.${RESET} ${WHITE}返回上级菜单${RESET}"
-        echo -e "${LINE_HEAVY}"
+        ui_line "  ${GRAY}╰──────────┴─────────────────────────┴──────────────────────────╯${RESET}"
+        [[ -n "$live_v6" ]] && (( ${#live_v6} > 22 )) && ui_line "  ${GRAY}完整 IPv6 : ${live_v6}${RESET}"
+        ui_line "${LINE_LIGHT}"
+        ui_line "  ${CYAN}1.${RESET} ${WHITE}立即强制刷新动态公网 IP${RESET}  ${GRAY}— 重新探测 IPv4/IPv6 并重写订阅链接${RESET}"
+        ui_line "  ${CYAN}2.${RESET} ${WHITE}绑定 DDNS 域名/指定地址${RESET}  ${GRAY}— 填入 DDNS 域名，换 IP 免重导订阅${RESET}"
+        ui_line "  ${CYAN}3.${RESET} ${WHITE}恢复自动追踪动态 IP 模式${RESET} ${GRAY}— 清除自定义域名，跟随实时公网 IP${RESET}"
+        ui_line "${LINE_LIGHT}"
+        ui_line "  ${CYAN}0.${RESET} ${WHITE}返回上级菜单${RESET}"
+        ui_line "${LINE_HEAVY}"
+        ui_flush
         echo -ne "  ${WHITE}请选择操作 [0-3]: ${RESET}"
         read -r addr_choice || return 0
 
         case "$addr_choice" in
             1)
                 echo -e "\n${YELLOW}--> 正在强制重新探测公网 IP 并刷新节点链接...${RESET}"
-                generate_links
+                probe_dual_stack_ips
+                generate_links "" "$CACHED_LIVE_V4" "$CACHED_LIVE_V6" "1"
                 setup_ip_sync_timer "quiet"
                 echo -e "${GREEN}节点链接已强制更新！${RESET}"
                 echo -e "${LINE_LIGHT}"
@@ -3235,7 +3442,7 @@ change_connect_host_menu() {
                 fi
                 CONNECT_HOST="$custom_host"
                 save_env_file
-                generate_links
+                generate_links "quiet" "$CACHED_LIVE_V4" "$CACHED_LIVE_V6" "1"
                 echo -e "\n${GREEN}--> 已绑定连接地址为: ${CONNECT_HOST} (无需重启服务)${RESET}"
                 echo -e "${LINE_LIGHT}"
                 cat "${SHOES_LINK_FILE}"
@@ -3246,7 +3453,8 @@ change_connect_host_menu() {
                 CONNECT_HOST=""
                 save_env_file
                 echo -e "\n${YELLOW}--> 已切换回自动追踪动态公网 IP 模式，正在同步当前 IP...${RESET}"
-                generate_links
+                probe_dual_stack_ips
+                generate_links "" "$CACHED_LIVE_V4" "$CACHED_LIVE_V6" "1"
                 setup_ip_sync_timer "quiet"
                 echo -e "${LINE_LIGHT}"
                 cat "${SHOES_LINK_FILE}"
@@ -3340,7 +3548,8 @@ update_core() {
             sleep 2
             if check_running; then
                 rm -f "${SHOES_BIN}.bak"
-                echo -e "${GREEN}核心平滑更新并重启成功！当前运行版本: $(get_local_version)${RESET}"
+                CACHED_LOCAL_VER=""
+                echo -e "${GREEN}核心平滑更新并重启成功！当前运行版本: $(get_local_version_cached)${RESET}"
             else
                 echo -e "${RED}新核心启动异常，正在自动回滚至旧版本核心...${RESET}"
                 if [[ -f "${SHOES_BIN}.bak" ]]; then
@@ -3348,8 +3557,9 @@ update_core() {
                     chmod 755 "${SHOES_BIN}"
                     systemctl restart shoes >/dev/null 2>&1 || true
                     sleep 2
+                    CACHED_LOCAL_VER=""
                     if check_running; then
-                        echo -e "${YELLOW}已成功回滚并恢复旧版本核心运行: $(get_local_version)${RESET}"
+                        echo -e "${YELLOW}已成功回滚并恢复旧版本核心运行: $(get_local_version_cached)${RESET}"
                     else
                         echo -e "${RED}回滚后服务仍未能启动，请检查 journalctl -u shoes -n 30！${RESET}"
                     fi
@@ -3359,6 +3569,7 @@ update_core() {
         else
             rm -f "${SHOES_BIN}.bak"
         fi
+        CACHED_LOCAL_VER=""
         refresh_core_update_state
     else
         refresh_core_update_state
@@ -3404,20 +3615,20 @@ uninstall_shoes() {
         groupdel "${SHOES_USER}" >/dev/null 2>&1 || true
     fi
     systemctl daemon-reload
+    invalidate_ui_caches
     refresh_core_update_state
     echo -e "${GREEN}Shoes 及其相关配置与防火墙规则已完全卸载 (系统原有 BBR 配置已完整保留)。${RESET}"
 }
 
-# 渲染双栈动态地址状态表格
+# 渲染双栈动态地址状态表格 (优先使用已加载的环境变量，零子进程)
 render_address_table() {
+    local env_loaded="${1:-0}"
     local v4_addr="未配置" v4_stat="${GRAY}— 等待安装部署${RESET}"
     local v6_addr="未配置" v6_stat="${GRAY}— 等待安装部署${RESET}"
 
     if [[ -f "${SHOES_ENV_FILE}" ]]; then
-        local env_conn env_v4 env_v6
-        env_conn=$(get_env_val "CONNECT_HOST")
-        env_v4=$(get_env_val "LAST_IPV4")
-        env_v6=$(get_env_val "LAST_IPV6")
+        [[ "$env_loaded" != "1" ]] && load_env_file
+        local env_conn="${CONNECT_HOST:-}" env_v4="${LAST_IPV4:-}" env_v6="${LAST_IPV6:-}"
         [[ -z "$env_v4" ]] && env_v4=$(extract_link_ipv4)
         [[ -z "$env_v6" ]] && env_v6=$(extract_link_ipv6)
         [[ -z "$env_v4" && -n "$CACHED_LIVE_V4" ]] && env_v4="$CACHED_LIVE_V4"
@@ -3427,7 +3638,8 @@ render_address_table() {
         systemctl is-active --quiet shoes-ip-sync.timer 2>/dev/null && timer_active=1
 
         if [[ -n "$env_conn" ]]; then
-            v4_addr="${CYAN}$(shorten_middle "$env_conn" 22)${RESET}"
+            shorten_middle_to_reply "$env_conn" 22
+            v4_addr="${CYAN}${REPLY}${RESET}"
             v4_stat="${CYAN}● DDNS / 固定地址${RESET}"
         elif [[ -n "$env_v4" ]]; then
             v4_addr="${WHITE}${env_v4}${RESET}"
@@ -3481,12 +3693,12 @@ render_address_table() {
         fi
     fi
 
-    echo -e "  ${GRAY}╭──────────┬─────────────────────────┬──────────────────────────╮${RESET}"
+    ui_line "  ${GRAY}╭──────────┬─────────────────────────┬──────────────────────────╮${RESET}"
     print_ip_table_row "${GRAY}地址类型${RESET}" "${GRAY}当前生效地址${RESET}" "${GRAY}动态同步与状态${RESET}"
-    echo -e "  ${GRAY}├──────────┼─────────────────────────┼──────────────────────────┤${RESET}"
+    ui_line "  ${GRAY}├──────────┼─────────────────────────┼──────────────────────────┤${RESET}"
     print_ip_table_row "${CYAN}IPv4${RESET}" "$v4_addr" "$v4_stat"
     print_ip_table_row "${CYAN}IPv6${RESET}" "$v6_addr" "$v6_stat"
-    echo -e "  ${GRAY}╰──────────┴─────────────────────────┴──────────────────────────╯${RESET}"
+    ui_line "  ${GRAY}╰──────────┴─────────────────────────┴──────────────────────────╯${RESET}"
 
     SYNC_V4_CHANGED=0
     SYNC_V6_CHANGED=0
@@ -3495,18 +3707,15 @@ render_address_table() {
 service_menu() {
     while true; do
         check_core_update
-        clear
-        local cur_sni="未配置" cur_host="未配置" cur_cipher="未配置"
-        if [[ -f "${SHOES_ENV_FILE}" ]]; then
-            cur_sni=$(get_env_val "SNI")
-            cur_host=$(get_env_val "HOST_NAME")
-            cur_cipher=$(get_env_val "SS_METHOD")
-            [[ -z "$cur_sni" ]] && cur_sni="未配置"
-            [[ -z "$cur_host" ]] && cur_host="未配置"
-            [[ -z "$cur_cipher" ]] && cur_cipher="未配置"
+        local cur_sni="未配置" cur_host="未配置" cur_cipher="未配置" env_loaded=0
+        if [[ -f "${SHOES_ENV_FILE}" ]] && load_env_file; then
+            env_loaded=1
+            cur_sni="${SNI:-未配置}"
+            cur_host="${HOST_NAME:-未配置}"
+            cur_cipher="${SS_METHOD:-未配置}"
         fi
-        local ver_str ver_disp run_disp opt1_desc
-        ver_str=$(get_local_version)
+        local ver_str ver_disp run_disp opt1_desc sni_short host_short
+        ver_str=$(get_local_version_cached)
         ver_disp=$(format_core_ver_disp "$ver_str")
         run_disp=$( check_running && echo "${GREEN}● 运行中${RESET}" || echo "${RED}○ 未运行${RESET}" )
         if [[ "$CORE_UPDATE_STATE" == "outdated" && -n "$CACHED_LATEST_VER" ]]; then
@@ -3514,29 +3723,33 @@ service_menu() {
         else
             opt1_desc="${GRAY}— 沙盒无损预检并平滑升级 Shoes (v0.3.8+)${RESET}"
         fi
+        shorten_middle_to_reply "$cur_sni" 18; sni_short="$REPLY"
+        shorten_middle_to_reply "$cur_host" 18; host_short="$REPLY"
 
-        echo -e "${LINE_HEAVY}"
-        echo -e "  ${CYAN}E-Shoes 节点与服务管理${RESET}"
-        echo -e "${LINE_HEAVY}"
+        ui_reset
+        ui_line "${LINE_HEAVY}"
+        ui_line "  ${CYAN}E-Shoes 节点与服务管理${RESET}"
+        ui_line "${LINE_HEAVY}"
         print_kv_2col "${GRAY}核心版本 :${RESET} ${ver_disp}" "${GRAY}运行状态 :${RESET} ${run_disp}"
-        print_kv_2col "${GRAY}伪装域名 :${RESET} ${WHITE}$(shorten_middle "$cur_sni" 18)${RESET}" "${GRAY}节点前缀 :${RESET} ${WHITE}$(shorten_middle "$cur_host" 18)${RESET}"
-        render_address_table
+        print_kv_2col "${GRAY}伪装域名 :${RESET} ${WHITE}${sni_short}${RESET}" "${GRAY}节点前缀 :${RESET} ${WHITE}${host_short}${RESET}"
+        render_address_table "$env_loaded"
         render_core_update_banner 1
-        echo -e "  ${CYAN}1.${RESET} ${WHITE}更新核心版本${RESET}  ${opt1_desc}"
-        echo -e "  ${CYAN}2.${RESET} ${WHITE}卸载节点服务${RESET}  ${GRAY}— 彻底清理程序、配置及放行规则 (保留BBR)${RESET}"
-        echo -e "  ${CYAN}3.${RESET} ${WHITE}启动节点服务${RESET}  ${GRAY}— 启动 Shoes 系统守护进程${RESET}"
-        echo -e "  ${CYAN}4.${RESET} ${WHITE}停止节点服务${RESET}  ${GRAY}— 停止 Shoes 系统守护进程${RESET}"
-        echo -e "  ${CYAN}5.${RESET} ${WHITE}重启节点服务${RESET}  ${GRAY}— 重新加载配置并重启进程${RESET}"
-        echo -e "  ${CYAN}6.${RESET} ${WHITE}重签自签证书${RESET}  ${GRAY}— 重新生成 AnyTLS 365天证书${RESET}"
-        echo -e "${LINE_LIGHT}"
-        echo -e "  ${CYAN}7.${RESET} ${WHITE}修改协议端口${RESET}  ${GRAY}— 单独或随机换端口，自动同步防火墙${RESET}"
-        echo -e "  ${CYAN}8.${RESET} ${WHITE}修改伪装域名${RESET}  ${GRAY}— 切换预设/自定义 Reality 与 AnyTLS${RESET}"
-        echo -e "  ${CYAN}9.${RESET} ${WHITE}修改节点前缀${RESET}  ${GRAY}— 自定义节点别名 (自动URI编码，免重启)${RESET}"
-        echo -e " ${CYAN}10.${RESET} ${WHITE}设置节点地址${RESET}  ${GRAY}— 强制刷新动态 IP 或绑定 DDNS 域名${RESET}"
-        echo -e " ${CYAN}11.${RESET} ${WHITE}切换SS加密法${RESET}  ${GRAY}— 切换 128-GCM / 256-GCM (${cur_cipher#2022-blake3-})${RESET}"
-        echo -e "${LINE_LIGHT}"
-        echo -e "  ${CYAN}0.${RESET} ${WHITE}返回上级菜单${RESET}"
-        echo -e "${LINE_HEAVY}"
+        ui_line "  ${CYAN}1.${RESET} ${WHITE}更新核心版本${RESET}  ${opt1_desc}"
+        ui_line "  ${CYAN}2.${RESET} ${WHITE}卸载节点服务${RESET}  ${GRAY}— 彻底清理程序、配置及放行规则 (保留BBR)${RESET}"
+        ui_line "  ${CYAN}3.${RESET} ${WHITE}启动节点服务${RESET}  ${GRAY}— 启动 Shoes 系统守护进程${RESET}"
+        ui_line "  ${CYAN}4.${RESET} ${WHITE}停止节点服务${RESET}  ${GRAY}— 停止 Shoes 系统守护进程${RESET}"
+        ui_line "  ${CYAN}5.${RESET} ${WHITE}重启节点服务${RESET}  ${GRAY}— 重新加载配置并重启进程${RESET}"
+        ui_line "  ${CYAN}6.${RESET} ${WHITE}重签自签证书${RESET}  ${GRAY}— 重新生成 AnyTLS 365天证书${RESET}"
+        ui_line "${LINE_LIGHT}"
+        ui_line "  ${CYAN}7.${RESET} ${WHITE}修改协议端口${RESET}  ${GRAY}— 单独或随机换端口，自动同步防火墙${RESET}"
+        ui_line "  ${CYAN}8.${RESET} ${WHITE}修改伪装域名${RESET}  ${GRAY}— 切换预设/自定义 Reality 与 AnyTLS${RESET}"
+        ui_line "  ${CYAN}9.${RESET} ${WHITE}修改节点前缀${RESET}  ${GRAY}— 自定义节点别名 (自动URI编码，免重启)${RESET}"
+        ui_line " ${CYAN}10.${RESET} ${WHITE}设置节点地址${RESET}  ${GRAY}— 强制刷新动态 IP 或绑定 DDNS 域名${RESET}"
+        ui_line " ${CYAN}11.${RESET} ${WHITE}切换SS加密法${RESET}  ${GRAY}— 切换 128-GCM / 256-GCM (${cur_cipher#2022-blake3-})${RESET}"
+        ui_line "${LINE_LIGHT}"
+        ui_line "  ${CYAN}0.${RESET} ${WHITE}返回上级菜单${RESET}"
+        ui_line "${LINE_HEAVY}"
+        ui_flush
         echo -ne "  ${WHITE}请选择操作 [0-11]: ${RESET}"
         read -r sub_choice || return 0
 
@@ -3588,40 +3801,42 @@ service_menu() {
 # ================== 主菜单 ==================
 show_main_menu() {
     check_core_update
-    clear
-    local fw_status ver_str inst_disp run_disp ver_disp fw_disp socks_stat s5_en s5_p opt3_tag=""
-    fw_status=$(detect_firewall)
-    ver_str=$(get_local_version)
+    local fw_status ver_str inst_disp run_disp ver_disp fw_disp socks_stat opt3_tag="" env_loaded=0
+    if [[ -f "${SHOES_ENV_FILE}" ]] && load_env_file; then
+        env_loaded=1
+    fi
+    fw_status=$(detect_firewall_cached)
+    ver_str=$(get_local_version_cached)
     inst_disp=$( check_installed && echo "${GREEN}● 已安装${RESET}" || echo "${YELLOW}○ 未安装${RESET}" )
     run_disp=$( check_running && echo "${GREEN}● 运行中${RESET}" || echo "${RED}○ 未运行${RESET}" )
     ver_disp=$(format_core_ver_disp "$ver_str")
     fw_disp=$( [[ "$fw_status" == "none" ]] && echo "${GREEN}● 未启用 (全放行)${RESET}" || echo "${YELLOW}● ${fw_status} (运行中)${RESET}" )
     [[ "$CORE_UPDATE_STATE" == "outdated" ]] && opt3_tag=" ${GREEN}(有新版)${RESET}"
 
-    s5_en=$(get_env_val "SOCKS_ENABLED")
-    if [[ "$s5_en" == "1" ]]; then
-        s5_p=$(get_env_val "SOCKS_PORT")
-        socks_stat="${GREEN}已开启:${s5_p}${RESET}"
+    if [[ "$env_loaded" == "1" && "${SOCKS_ENABLED:-0}" == "1" && -n "${SOCKS_PORT:-}" ]]; then
+        socks_stat="${GREEN}已开启:${SOCKS_PORT}${RESET}"
     else
         socks_stat="${GRAY}未开启${RESET}"
     fi
 
-    echo -e "${LINE_HEAVY}"
-    echo -e "  ${CYAN}E-Shoes 代理节点一键管理脚本${RESET} ${GRAY}v4.6.6${RESET}"
-    echo -e "${LINE_HEAVY}"
+    ui_reset
+    ui_line "${LINE_HEAVY}"
+    ui_line "  ${CYAN}E-Shoes 代理节点一键管理脚本${RESET} ${GRAY}v4.6.7${RESET}"
+    ui_line "${LINE_HEAVY}"
     print_kv_2col "${GRAY}服务状态 :${RESET} ${inst_disp}" "${GRAY}运行状态 :${RESET} ${run_disp}"
     print_kv_2col "${GRAY}核心版本 :${RESET} ${ver_disp}" "${GRAY}防护状态 :${RESET} ${fw_disp}"
-    render_address_table
+    render_address_table "$env_loaded"
     render_core_update_banner 0
-    echo -e "  ${CYAN}1.${RESET} ${WHITE}全新安装部署${RESET}  ${GRAY}— 随机分配 >20300 端口并自动放行${RESET}"
-    echo -e "  ${CYAN}2.${RESET} ${WHITE}修复系统环境${RESET}  ${GRAY}— 保留原有节点配置、校准密钥与防火墙${RESET}"
-    echo -e "  ${CYAN}3.${RESET} ${WHITE}节点服务管理${RESET}  ${GRAY}— 无损更新 / 改端口 / 改SNI / 切换加密${RESET}${opt3_tag}"
-    echo -e "  ${CYAN}4.${RESET} ${WHITE}查看节点链接${RESET}  ${GRAY}— 实时校准双栈动态 IP 并输出订阅${RESET}"
-    echo -e "  ${CYAN}5.${RESET} ${WHITE}查看实时日志${RESET}  ${GRAY}— 追踪 Shoes 核心运行状态与排错${RESET}"
-    echo -e "  ${CYAN}6.${RESET} ${WHITE}SS5 出口管理${RESET}  ${GRAY}— 单独开关 AI 专用 SOCKS5 节点 (${socks_stat}${GRAY})${RESET}"
-    echo -e "${LINE_LIGHT}"
-    echo -e "  ${CYAN}0.${RESET} ${WHITE}退出管理脚本${RESET}"
-    echo -e "${LINE_HEAVY}"
+    ui_line "  ${CYAN}1.${RESET} ${WHITE}全新安装部署${RESET}  ${GRAY}— 随机分配 >20300 端口并自动放行${RESET}"
+    ui_line "  ${CYAN}2.${RESET} ${WHITE}修复系统环境${RESET}  ${GRAY}— 保留原有节点配置、校准密钥与防火墙${RESET}"
+    ui_line "  ${CYAN}3.${RESET} ${WHITE}节点服务管理${RESET}  ${GRAY}— 无损更新 / 改端口 / 改SNI / 切换加密${RESET}${opt3_tag}"
+    ui_line "  ${CYAN}4.${RESET} ${WHITE}查看节点链接${RESET}  ${GRAY}— 实时校准双栈动态 IP 并输出订阅${RESET}"
+    ui_line "  ${CYAN}5.${RESET} ${WHITE}查看实时日志${RESET}  ${GRAY}— 追踪 Shoes 核心运行状态与排错${RESET}"
+    ui_line "  ${CYAN}6.${RESET} ${WHITE}SS5 出口管理${RESET}  ${GRAY}— 单独开关 AI 专用 SOCKS5 节点 (${socks_stat}${GRAY})${RESET}"
+    ui_line "${LINE_LIGHT}"
+    ui_line "  ${CYAN}0.${RESET} ${WHITE}退出管理脚本${RESET}"
+    ui_line "${LINE_HEAVY}"
+    ui_flush
     echo -ne "  ${WHITE}请选择操作 [0-6]: ${RESET}"
     read -r choice || exit 0
 }
@@ -3629,6 +3844,7 @@ show_main_menu() {
 require_root
 require_systemd
 ensure_base_deps
+init_utf8_locale
 
 # 支持 systemd 定时器后台静默调用: shoes-ip-sync --sync-ip
 if [[ "$1" == "--sync-ip" ]]; then
@@ -3636,9 +3852,8 @@ if [[ "$1" == "--sync-ip" ]]; then
     exit 0
 fi
 
-# 启动面板时自动校准一次动态公网 IP 与内核版本状态
-sync_dynamic_ip "startup"
-check_core_update
+# 启动面板时并行校准动态公网 IP 与内核版本状态
+startup_parallel_probe
 
 while true; do
     show_main_menu
