@@ -2,11 +2,11 @@
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 # ======================================================================
-# E-Shoes 代理节点一键管理脚本 (v4.6.8 — 极致丝滑性能与双端自适应版)
+# E-Shoes 代理节点一键管理脚本 (v4.6.9 — 极致丝滑性能与双端自适应版)
 # 优化：原生 ESC 颜色 + 单次 LC_ALL=C 零 locale 抖动宽度引擎，毫秒级响应
 # 优化：/run/shoes-core-ver.cache 30分钟持久化 + 已部署节点启动 ~30ms 瞬开
 # 优化：PC 宽屏(67列) / 手机窄屏(<68列) 双端自适应卡片排版，零错位不折行
-# 修复：keep 模式统一回滚/清理、全交互 EOF 保护、临时路径数组自动回收
+# 新增：服务菜单展示 AnyTLS 证书剩余有效期，并新增 [12] 一键查看证书详情
 # ======================================================================
 
 # ================== 颜色代码与风格统一 ==================
@@ -39,7 +39,7 @@ LIMITS_CONF="/etc/security/limits.d/98-shoes-limits.conf"
 SYSCTL_CONF="/etc/sysctl.d/98-shoes-tuning.conf"
 LOCK_FILE="/run/shoes-manage.lock"
 CORE_VER_CACHE="/run/shoes-core-ver.cache"
-IP_SYNC_VER="4.6.8"
+IP_SYNC_VER="4.6.9"
 SHOES_USER="shoes"
 GH_DL_PREFIX="https://github.com"
 
@@ -59,6 +59,9 @@ CORE_CHECK_TS=0
 CACHED_FW_STATUS=""
 CACHED_LOCAL_VER=""
 CACHED_TIMER_ACTIVE=""
+CACHED_CERT_LOADED=0
+CACHED_CERT_PC=""
+CACHED_CERT_MOBILE=""
 TERM_COLS=80
 UI_NARROW=0
 UI_W=67
@@ -77,6 +80,9 @@ invalidate_ui_caches() {
     CACHED_FW_STATUS=""
     CACHED_LOCAL_VER=""
     CACHED_TIMER_ACTIVE=""
+    CACHED_CERT_LOADED=0
+    CACHED_CERT_PC=""
+    CACHED_CERT_MOBILE=""
 }
 
 detect_term_width() {
@@ -464,6 +470,49 @@ get_local_version_cached() {
     fi
 }
 
+get_cert_expiry_cached() {
+    if (( CACHED_CERT_LOADED == 1 )); then
+        return 0
+    fi
+    local cert_file="${SHOES_CONF_DIR}/cert.pem"
+    if [[ ! -f "$cert_file" ]]; then
+        CACHED_CERT_PC="${GRAY}(未生成)${RESET}"
+        CACHED_CERT_MOBILE="${GRAY}(未生成)${RESET}"
+        CACHED_CERT_LOADED=1
+        return 0
+    fi
+
+    local end_raw end_ts="" end_date="" rem_days
+    end_raw=$(openssl x509 -in "$cert_file" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')
+    if [[ -n "$end_raw" ]]; then
+        end_ts=$(date -d "$end_raw" +%s 2>/dev/null || true)
+    fi
+    if [[ "$end_ts" =~ ^[0-9]+$ ]]; then
+        if ! printf -v end_date '%(%Y-%m-%d)T' "$end_ts" 2>/dev/null; then
+            end_date=$(date -d "@$end_ts" '+%Y-%m-%d' 2>/dev/null || echo "$end_raw")
+        fi
+        now_epoch_to_reply
+        rem_days=$(( (end_ts - REPLY) / 86400 ))
+        if (( rem_days < 0 )); then
+            CACHED_CERT_PC="${RED}(已过期, ${end_date})${RESET}"
+            CACHED_CERT_MOBILE="${RED}(已过期)${RESET}"
+        elif (( rem_days <= 30 )); then
+            CACHED_CERT_PC="${YELLOW}(剩${rem_days}天, ${end_date})${RESET}"
+            CACHED_CERT_MOBILE="${YELLOW}(剩${rem_days}天)${RESET}"
+        else
+            CACHED_CERT_PC="${GREEN}(剩${rem_days}天, ${end_date})${RESET}"
+            CACHED_CERT_MOBILE="${GREEN}(剩${rem_days}天)${RESET}"
+        fi
+    elif [[ -n "$end_raw" ]]; then
+        CACHED_CERT_PC="${CYAN}(至 ${end_raw})${RESET}"
+        CACHED_CERT_MOBILE="${CYAN}(有效)${RESET}"
+    else
+        CACHED_CERT_PC="${YELLOW}(读取失败)${RESET}"
+        CACHED_CERT_MOBILE="${YELLOW}(异常)${RESET}"
+    fi
+    CACHED_CERT_LOADED=1
+}
+
 is_valid_semver_tag() {
     [[ "$1" =~ ^[0-9]+\.[0-9]+([.0-9A-Za-z_-]*)$ ]]
 }
@@ -529,7 +578,7 @@ fetch_latest_version_quiet() {
         return 0
     fi
 
-    loc_ver=$(curl -fsSL -H "Accept: application/vnd.github+json" -A "eshoes-updater/4.6.8" \
+    loc_ver=$(curl -fsSL -H "Accept: application/vnd.github+json" -A "eshoes-updater/4.6.9" \
         --connect-timeout 2 --max-time 3 \
         "https://api.github.com/repos/cfal/shoes/releases/latest" 2>/dev/null \
         | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v?[^"]+"' | head -n 1 \
@@ -1630,6 +1679,7 @@ EOF
     mv -f "$tmp_key" "$key_out"
     mv -f "$tmp_cert" "$cert_out"
     apply_conf_permissions
+    CACHED_CERT_LOADED=0
     return 0
 }
 
@@ -1967,7 +2017,7 @@ setup_ip_sync_timer() {
 
     cat > "${IP_SYNC_BIN}.tmp.$$" <<'SYNC_EOF'
 #!/bin/bash
-# SHOES_IP_SYNC_VER=4.6.8
+# SHOES_IP_SYNC_VER=4.6.9
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 SHOES_CONF_DIR="/etc/shoes"
@@ -2366,7 +2416,7 @@ get_latest_version() {
 
     for mode in "v4" "auto"; do
         [[ "$mode" == "v4" ]] && curl_opts=("-4") || curl_opts=()
-        loc_ver=$(curl "${curl_opts[@]}" -fsSL -H "Accept: application/vnd.github+json" -A "eshoes-updater/4.6.8" \
+        loc_ver=$(curl "${curl_opts[@]}" -fsSL -H "Accept: application/vnd.github+json" -A "eshoes-updater/4.6.9" \
             --connect-timeout 6 --max-time 10 "https://api.github.com/repos/cfal/shoes/releases/latest" 2>/dev/null \
             | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v?[^"]+"' | head -n 1 \
             | sed -E 's/.*"v?([^"]+)"/\1/' | tr -d '\r\n[:space:]')
@@ -3648,6 +3698,69 @@ change_connect_host_menu() {
 }
 
 # ================== 证书管理 ==================
+show_certificate_info() {
+    local cert_file="${SHOES_CONF_DIR}/cert.pem"
+    ui_prepare_layout
+    echo ""
+    if [[ ! -f "$cert_file" ]]; then
+        echo -e "${YELLOW}尚未找到 AnyTLS 自签证书 (${cert_file})，请先安装部署或选择 [6] 重签证书。${RESET}"
+        return 1
+    fi
+
+    local subj san_info nb_raw na_raw nb_fmt na_fmt sha256_fp status_txt=""
+    subj=$(openssl x509 -in "$cert_file" -noout -subject 2>/dev/null | sed 's/^subject=[[:space:]]*//')
+    san_info=$(openssl x509 -in "$cert_file" -noout -ext subjectAltName 2>/dev/null | grep -v 'X509v3 Subject Alternative Name' | tr -d '\r' | sed 's/^[[:space:]]*//')
+    if [[ -z "$san_info" ]]; then
+        san_info=$(openssl x509 -in "$cert_file" -noout -text 2>/dev/null | awk '/Subject Alternative Name/{getline; gsub(/^[ \t]+/, ""); print; exit}')
+    fi
+    nb_raw=$(openssl x509 -in "$cert_file" -noout -startdate 2>/dev/null | sed 's/^notBefore=//')
+    na_raw=$(openssl x509 -in "$cert_file" -noout -enddate 2>/dev/null | sed 's/^notAfter=//')
+    sha256_fp=$(openssl x509 -in "$cert_file" -noout -fingerprint -sha256 2>/dev/null | sed 's/^.*=//')
+
+    local nb_ts="" na_ts="" rem_days
+    [[ -n "$nb_raw" ]] && nb_ts=$(date -d "$nb_raw" +%s 2>/dev/null || true)
+    [[ -n "$na_raw" ]] && na_ts=$(date -d "$na_raw" +%s 2>/dev/null || true)
+    if [[ "$nb_ts" =~ ^[0-9]+$ ]]; then
+        if ! printf -v nb_fmt '%(%Y-%m-%d %H:%M:%S)T' "$nb_ts" 2>/dev/null; then
+            nb_fmt=$(date -d "@$nb_ts" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$nb_raw")
+        fi
+    else
+        nb_fmt="${nb_raw:-未知}"
+    fi
+    if [[ "$na_ts" =~ ^[0-9]+$ ]]; then
+        if ! printf -v na_fmt '%(%Y-%m-%d %H:%M:%S)T' "$na_ts" 2>/dev/null; then
+            na_fmt=$(date -d "@$na_ts" '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "$na_raw")
+        fi
+        now_epoch_to_reply
+        rem_days=$(( (na_ts - REPLY) / 86400 ))
+        if (( rem_days < 0 )); then
+            status_txt="${RED}已过期 ($((-rem_days)) 天前)${RESET}"
+        elif (( rem_days <= 30 )); then
+            status_txt="${YELLOW}即将过期 (剩余 ${rem_days} 天)${RESET}"
+        else
+            status_txt="${GREEN}有效 (剩余 ${rem_days} 天)${RESET}"
+        fi
+    else
+        na_fmt="${na_raw:-未知}"
+        status_txt="${CYAN}未知${RESET}"
+    fi
+
+    echo -e "${LINE_HEAVY}"
+    echo -e "  ${CYAN}AnyTLS 自签 TLS 证书详情${RESET}"
+    echo -e "${LINE_HEAVY}"
+    echo -e "  ${GRAY}证书路径 :${RESET} ${WHITE}${cert_file}${RESET}"
+    echo -e "  ${GRAY}证书主题 :${RESET} ${WHITE}${subj:-未知}${RESET}"
+    [[ -n "$san_info" ]] && echo -e "  ${GRAY}SAN 域名 :${RESET} ${CYAN}${san_info}${RESET}"
+    echo -e "  ${GRAY}生效时间 :${RESET} ${WHITE}${nb_fmt}${RESET}"
+    echo -e "  ${GRAY}到期时间 :${RESET} ${WHITE}${na_fmt}${RESET}"
+    echo -e "  ${GRAY}有效状态 :${RESET} ${status_txt}"
+    echo -e "  ${GRAY}SHA-256  :${RESET} ${GRAY}${sha256_fp:-未知}${RESET}"
+    echo -e "${LINE_LIGHT}"
+    echo -e "  ${CYAN}公开证书内容 (PEM):${RESET}"
+    cat "$cert_file"
+    echo -e "${LINE_HEAVY}"
+}
+
 update_certificate() {
     echo -e "\n${YELLOW}--> 正在重新生成 TLS 证书...${RESET}"
     if [[ ! -d "${SHOES_CONF_DIR}" ]] || [[ ! -f "${SHOES_ENV_FILE}" ]]; then
@@ -3896,6 +4009,7 @@ render_address_table() {
 service_menu() {
     while true; do
         check_core_update
+        get_cert_expiry_cached
         local cur_sni="未配置" cur_host="未配置" cur_cipher="未配置" env_loaded=0
         if [[ -f "${SHOES_ENV_FILE}" ]] && load_env_file; then
             env_loaded=1
@@ -3937,32 +4051,34 @@ service_menu() {
             ui_line "  ${CYAN}3.${RESET} ${WHITE}启动节点服务${RESET}"
             ui_line "  ${CYAN}4.${RESET} ${WHITE}停止节点服务${RESET}"
             ui_line "  ${CYAN}5.${RESET} ${WHITE}重启节点服务${RESET}"
-            ui_line "  ${CYAN}6.${RESET} ${WHITE}重签自签证书${RESET}"
+            ui_line "  ${CYAN}6.${RESET} ${WHITE}重签自签证书${RESET} ${CACHED_CERT_MOBILE}"
             ui_line "${LINE_LIGHT}"
             ui_line "  ${CYAN}7.${RESET} ${WHITE}修改协议端口${RESET}"
             ui_line "  ${CYAN}8.${RESET} ${WHITE}修改伪装域名${RESET}"
             ui_line "  ${CYAN}9.${RESET} ${WHITE}修改节点前缀${RESET}"
             ui_line " ${CYAN}10.${RESET} ${WHITE}设置节点地址${RESET}"
             ui_line " ${CYAN}11.${RESET} ${WHITE}切换SS加密法${RESET} ${GRAY}(${cur_cipher#2022-blake3-})${RESET}"
+            ui_line " ${CYAN}12.${RESET} ${WHITE}查看证书详情${RESET}"
         else
             ui_line "  ${CYAN}1.${RESET} ${WHITE}更新核心版本${RESET}  ${opt1_desc}"
             ui_line "  ${CYAN}2.${RESET} ${WHITE}卸载节点服务${RESET}  ${GRAY}— 彻底清理程序、配置及放行规则 (保留BBR)${RESET}"
             ui_line "  ${CYAN}3.${RESET} ${WHITE}启动节点服务${RESET}  ${GRAY}— 启动 Shoes 系统守护进程${RESET}"
             ui_line "  ${CYAN}4.${RESET} ${WHITE}停止节点服务${RESET}  ${GRAY}— 停止 Shoes 系统守护进程${RESET}"
             ui_line "  ${CYAN}5.${RESET} ${WHITE}重启节点服务${RESET}  ${GRAY}— 重新加载配置并重启进程${RESET}"
-            ui_line "  ${CYAN}6.${RESET} ${WHITE}重签自签证书${RESET}  ${GRAY}— 重新生成 AnyTLS 365天证书${RESET}"
+            ui_line "  ${CYAN}6.${RESET} ${WHITE}重签自签证书${RESET}  ${GRAY}— 重签 AnyTLS 证书${RESET} ${CACHED_CERT_PC}"
             ui_line "${LINE_LIGHT}"
             ui_line "  ${CYAN}7.${RESET} ${WHITE}修改协议端口${RESET}  ${GRAY}— 单独或随机换端口，自动同步防火墙${RESET}"
             ui_line "  ${CYAN}8.${RESET} ${WHITE}修改伪装域名${RESET}  ${GRAY}— 切换预设/自定义 Reality 与 AnyTLS${RESET}"
             ui_line "  ${CYAN}9.${RESET} ${WHITE}修改节点前缀${RESET}  ${GRAY}— 自定义节点别名 (自动URI编码，免重启)${RESET}"
             ui_line " ${CYAN}10.${RESET} ${WHITE}设置节点地址${RESET}  ${GRAY}— 强制刷新动态 IP 或绑定 DDNS 域名${RESET}"
             ui_line " ${CYAN}11.${RESET} ${WHITE}切换SS加密法${RESET}  ${GRAY}— 切换 128-GCM / 256-GCM (${cur_cipher#2022-blake3-})${RESET}"
+            ui_line " ${CYAN}12.${RESET} ${WHITE}查看证书详情${RESET}  ${GRAY}— 一键显示 AnyTLS 证书有效期、指纹与 PEM 内容${RESET}"
         fi
         ui_line "${LINE_LIGHT}"
         ui_line "  ${CYAN}0.${RESET} ${WHITE}返回上级菜单${RESET}"
         ui_line "${LINE_HEAVY}"
         ui_flush
-        echo -ne "  ${WHITE}请选择操作 [0-11]: ${RESET}"
+        echo -ne "  ${WHITE}请选择操作 [0-12]: ${RESET}"
         read -r sub_choice || return 0
 
         case "$sub_choice" in
@@ -4002,6 +4118,7 @@ service_menu() {
             9) change_hostname_menu; echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
             10) change_connect_host_menu ;;
             11) change_ss_cipher_menu; echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
+            12) show_certificate_info; echo "" && read -n 1 -s -r -p "按任意键返回..." ;;
             0) return ;;
             *) echo -e "${RED}无效选项，请重新输入！${RESET}"; sleep 1 ;;
         esac
@@ -4047,9 +4164,9 @@ show_main_menu() {
     ui_reset
     ui_line "${LINE_HEAVY}"
     if (( UI_NARROW == 1 )); then
-        ui_line "  ${CYAN}E-Shoes 管理脚本${RESET} ${GRAY}v4.6.8${RESET}"
+        ui_line "  ${CYAN}E-Shoes 管理脚本${RESET} ${GRAY}v4.6.9${RESET}"
     else
-        ui_line "  ${CYAN}E-Shoes 代理节点一键管理脚本${RESET} ${GRAY}v4.6.8${RESET}"
+        ui_line "  ${CYAN}E-Shoes 代理节点一键管理脚本${RESET} ${GRAY}v4.6.9${RESET}"
     fi
     ui_line "${LINE_HEAVY}"
     print_kv_2col "${GRAY}服务状态 :${RESET} ${inst_disp}" "${GRAY}运行状态 :${RESET} ${run_disp}"
